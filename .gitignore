@@ -1,0 +1,21 @@
+# Submission artifacts and transcripts (AGENTS.md: keep out of version control)
+/chat_transcript.md
+/chat_transcript.zip
+/log.txt
+/agent-trace/
+/agent-trace.zip
+/code.zip
+/output.csv
+/submission-stage/
+
+# Local environment and secrets
+.venv/
+.env
+.env.*
+!.env.example
+
+# Caches and run byproducts
+__pycache__/
+*.pyc
+.pytest_cache/
+/.cache/

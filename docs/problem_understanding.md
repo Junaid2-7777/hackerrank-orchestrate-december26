@@ -1,0 +1,83 @@
+# Problem understanding
+
+Digest of [problem_statement.md](../problem_statement.md), [README.md](../README.md) and [SUBMISSION.md](../SUBMISSION.md), checked against the dataset on 2026-12-12. The challenge page itself needs a HackerRank login and was not read, so upload slots and deadlines are unverified.
+
+## The job
+
+A marketing agency reviews budgets for 30 client campaigns. Each request (a "case") asks where the client's next dollars should go. For each of the 500 scored cases, produce a plan that says:
+
+1. Which ad variants to fund, in which scope, for how many USD.
+2. How much budget stays unallocated, and why.
+3. The primary and secondary metric for each ad and scope that affects the decision.
+4. Creative recommendations (keep, edit, or a new brief) where the request calls for them.
+5. Completed A/B findings and proposed A/B tests.
+6. Evidence references for every claim.
+7. A short rationale.
+
+Unsupported spending stays unallocated. Leaving money unspent is a valid and often correct answer.
+
+## Request fields
+
+`case_id, campaign_id, question, as_of, decision_deadline, budget_usd, objective, success_event, outcome_value_usd, incentive_cost_usd, secondary_metric, secondary_operator, secondary_limit_pct`
+
+| Field | Use |
+| --- | --- |
+| `question` | Free text. Carries the specific ask and often extra terms (test prices, per-ad unit values, the outcome definition). Read it closely. |
+| `as_of` | Evidence cutoff. Use only records reported on or before it. |
+| `decision_deadline` | A result that settles after this cannot change today's booking. |
+| `objective` | `cost_per_outcome` (418 cases), `net_value` (52), `max_confirmed_outcomes` (30). |
+| `success_event` | The qualifying outcome event. Matches `outcome_reports.event` with `stage = 'outcome'`. |
+| `outcome_value_usd`, `incentive_cost_usd` | Set on 36 and 10 cases. Used for `net_value`. |
+| `secondary_*` | Protected metric, operator (`<=` on 490 cases, `>=` on 10) and limit in percent. |
+
+## Primary metrics
+
+- `cost_per_outcome` = spend / qualifying outcomes. Lower is better.
+- `net_value` = outcomes x `outcome_value_usd` - spend. Verified on sample `case_12` (19 x 26 - 58 = 436). Some questions give per-ad signed contribution values instead. How `incentive_cost_usd` enters is not yet verified against a sample.
+- `max_confirmed_outcomes` = count of confirmed qualifying outcomes.
+
+Secondary metric = numerator / denominator x 100 from `secondary_reports`, compared to the limit with the request's operator.
+
+## Decision rules implied by the statement and samples
+
+- Fund only eligible scopes and respect `case_scopes.max_spend_usd`, `ad_limits.max_spend_usd` and `ad_limits.remaining_capacity`.
+- An ad that fails the secondary limit is not funded, even when it wins on the primary metric (sample `case_01`, Boston video).
+- A pending result (`count` or `numerator` is NULL with a `settles_on` date) cannot support funding today. Report it as `pending` with `meets_limit: null`.
+- Report metrics for the losing and failing options too. Sample plans list every ad and scope that affected the decision, with `spend_usd` and `qualifying_outcomes` alongside `primary` and `secondary`.
+- `unallocated_budget_usd` = `budget_usd` - sum of allocations. Test cost does not reduce it.
+
+## A/B comparisons
+
+- Completed test: `status: "analyzed"`, real `comparison_id` and arm IDs, both arms' primary and secondary results, which arms met the limit, what is pending.
+- Credit a specific creative element only when the test held audience, placement and offer fixed and varied that one element. If arms differ in several ways, compare the full ads.
+- Language comparisons must check both the copy language and the audience language setting.
+- Proposed test: `status: "proposed"`, `comparison_id: null`, short arm names, `varied`, `held_fixed`, and a `decision_rule` on both metrics.
+- If the request gives test prices: `estimated_cost_usd` (both arms plus one-time fees), `available_for_test_usd` (budget left after rollout), `fits_budget`. If it gives a result deadline: `fits_deadline`, counting delivery plus reporting time.
+
+## Creative evidence
+
+- Cite the exact timestamp, image detail or line of copy when a creative detail changes the decision.
+- Video segment timestamps are measured from the start of the linked original video. Include window bounds when the request depends on which portion played.
+- Segment engagement picks what to test. Qualifying outcomes decide what to fund.
+- Peer ads are idea sources. Use peer performance as a benchmark only when goal, audience and measurement window are comparable.
+- A new-creative request needs a usable brief: scene, headline or copy, and CTA, with the evidence behind it.
+
+## Deliverables
+
+| File | Contents |
+| --- | --- |
+| `output.csv` (repo root) | 500 rows, header `case_id,allocations_json,unallocated_budget_usd,decision_metrics_json,creative_recommendations_json,comparisons_json,evidence_refs_json,rationale`. Generated by the solution, never hand-edited. |
+| `code.zip` | Contents of `code/`: agent, evaluator, tools, prompts, dependency manifest, config template, README, scored agent traces, `evaluation/evaluation.md` (one verdict per scored case), `evaluation/usage_report.md` (models, calls, tokens, cost, per-request averages). |
+| `chat_transcript.zip` | `log.txt` and `agent-trace.zip` at the archive root. |
+
+## Scoring, as described
+
+- Eligible ads and placements, allocations that reconcile to the budget, objective and secondary limit respected.
+- Metrics, creative recommendations, comparison findings or proposals, citations and rationale that follow from evidence available at `as_of`.
+- The evaluator is judged on three stages per case: evidence retrieved, reasoning, decision.
+
+## Open questions
+
+- Exact treatment of `incentive_cost_usd` in `net_value`.
+- Whether an `ad_limits` row reported by `as_of` but effective after it constrains today's plan (184 of 792 rows have `effective_on > as_of`).
+- Model provider and budget for the 500-case run. No API key is configured yet.
