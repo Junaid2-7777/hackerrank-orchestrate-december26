@@ -21,6 +21,10 @@ Parsed today:
 sample each arm needs, the daily rate, review days, the start date and the date the result is needed by).
 `verify.normalize_comparisons` uses them to set the cost and feasibility fields of a proposed comparison.
 
+`requested_deliverables` reads whether the question asks for a proposed test (for the agent's checklist and its
+one completeness nudge), and `stated_unit_values` / `says_subtract_incentive` ground the unit values and the
+incentive setting a model sends (verify.validate_directives).
+
 Each regex matches one dataset template and nothing else; text it does not match is left to the model.
 """
 from __future__ import annotations
@@ -100,6 +104,24 @@ _MONTH = "(?:" + "|".join(MONTH_NAMES) + ")"
 MONTH_DAY = re.compile(r"\b(" + "|".join(MONTH_NAMES) + r") (\d{1,2})\b")
 TEST_START = re.compile(rf"\btest slot is ({_MONTH} \d{{1,2}})\b|\bStart ({_MONTH} \d{{1,2}})\b"
                         r"|\bclearance for the new \w+ begins (\d{4}-\d{2}-\d{2})\b")
+
+
+# A proposed test the question asks for: an imperative at the start of a clause ("Propose one follow-up A/B test",
+# "Then sketch the two-arm verification-message test", "specify a follow-up that can isolate the framing claim")
+# that mentions a test. On the 37 samples this finds exactly the 7 rows with a proposed comparison.
+ASK_VERB = re.compile(r"(?:^|\bthen\s+|\band\s+|[,;:]\s+)(?:propose|design|recommend|draft|sketch|specify|suggest|write)\b(.*)", re.I)
+ASK_TOPIC = re.compile(r"(?<!if we )\b(?:tests?|testable|comparison|experiment|follow-up|a/b)\b", re.I)
+ASK_CONDITIONAL = re.compile(r"\bonly if\b|\bif needed\b|\bif it addresses\b", re.I)
+DRAFT_QUESTION = re.compile(r"^the draft creative question is", re.I)
+SENTENCE_BREAK = re.compile(r"(?<=[.?!])\s+(?=[A-Z\"“'])")
+
+# Unit values a model may send: the "$N" figures of an ad's limit in force (not a block or reservation price), and
+# the "$N" figures of the question whose nearest following ad ID is that ad ("$22 ... for ad_09 and $25 for ad_11").
+DOLLAR = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
+PRICE_NOT_VALUE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?) total\b|full \$(\d[\d,]*(?:\.\d+)?) booking")
+AD_TOKEN = re.compile(r"\bad_\d+\b")
+# Wording that says the per-outcome incentive is to be subtracted from a stated value.
+SUBTRACT_WORDING = re.compile(r"\bsubtract(?:s|ing)? the (?:per-\w+ )?incentive|\bbefore (?:the )?(?:per-\w+ )?incentives?\b", re.I)
 
 
 def _amount(text: str) -> float:
@@ -617,6 +639,59 @@ def test_terms(req: Request, limits: list[dict]) -> dict | None:
 
 
 test_terms.__test__ = False      # not a pytest test, although its name starts with "test"
+
+
+# -- what the question asks for, and the figures it states ------------------------------------------------
+
+
+def question_sentences(question: str) -> list[str]:
+    return [s.strip() for s in SENTENCE_BREAK.split(question or "") if s.strip()]
+
+
+def requested_deliverables(req: Request) -> dict:
+    """What the question asks the plan to deliver beyond the booking.
+
+    {"test": the sentence that asks for a proposed test, or None; "conditional": sentences that ask for a test only
+    under a condition ("only if", "if needed", "if it addresses the question"), which the model settles from the
+    records}. The templated sentence "The draft creative question is ..." quotes a client and is not an ask.
+    """
+    asks, conditional = [], []
+    for s in question_sentences(req.question):
+        if DRAFT_QUESTION.match(s):
+            continue
+        m = ASK_VERB.search(s)
+        if m and ASK_TOPIC.search(m.group(1)):
+            (conditional if ASK_CONDITIONAL.search(s) else asks).append(s)
+    return {"test": asks[0] if asks else None, "conditional": conditional}
+
+
+def stated_unit_values(store: Store, req: Request, ad_id: str) -> set[float]:
+    """Dollar figures the request states for `ad_id` that could be its value per qualifying outcome: every "$N" in
+    a limit in force on that ad except a block or reservation price, and every "$N" in the question whose nearest
+    following ad ID in the same sentence is `ad_id`. A swapped pair of per-ad terms therefore does not match."""
+    found: set[float] = set()
+    for lim in _current_limits(store, req):
+        if lim["ad_id"] != ad_id:
+            continue
+        reason = lim["reason"] or ""
+        prices = {_amount(a or b) for a, b in PRICE_NOT_VALUE.findall(reason)}
+        if lim["max_spend_usd"] is not None:
+            prices.add(float(lim["max_spend_usd"]))
+        found |= {v for v in (_amount(x) for x in DOLLAR.findall(reason)) if v not in prices}
+    for sentence in question_sentences(req.question):
+        ads = [(m.start(), m.group(0)) for m in AD_TOKEN.finditer(sentence)]
+        for m in DOLLAR.finditer(sentence):
+            after = [ad for pos, ad in ads if pos > m.end()]
+            if after and after[0] == ad_id:
+                found.add(_amount(m.group(1)))
+    return found
+
+
+def says_subtract_incentive(store: Store, req: Request) -> bool:
+    """The question or a limit in force says a stated value comes before the per-outcome incentive, or says to
+    subtract it."""
+    texts = [req.question] + [lim["reason"] or "" for lim in _current_limits(store, req)]
+    return any(SUBTRACT_WORDING.search(t) for t in texts)
 
 
 def auto_directives(store: Store, req: Request) -> AutoTerms:

@@ -55,19 +55,25 @@ def outcome_state(store: Store, req: Request, delivery_id: str, override_report_
 
     Default choice: the latest visible snapshot of the success event, ignoring
     operational or dashboard exports when a signed or plain snapshot exists.
+    An override that names no visible snapshot of the success event for this
+    delivery is not applied, and is recorded in "override_ignored" so the
+    verifier can say so instead of dropping it silently.
     """
     rows = [r for r in store.outcomes_by_delivery.get(delivery_id, []) if r["event"] == req.success_event]
     vis = visible(rows, req.as_of)
     n_hidden = len(hidden(rows, req.as_of))
     if not vis:
         return {"status": "unavailable", "count": None, "report_id": None, "settles_on": None, "reported_on": None,
-                "definition": None, "snapshots": [], "hidden_after_cutoff": n_hidden}
+                "definition": None, "snapshots": [], "hidden_after_cutoff": n_hidden, "override_ignored": override_report_id or None}
     signed = [r for r in vis if not is_operational(r["measurement_definition"])]
     chosen = (signed or vis)[-1]
+    ignored = None
     if override_report_id:
         match = [r for r in vis if r["report_id"] == override_report_id]
         if match:
             chosen = match[0]
+        else:
+            ignored = override_report_id
     snapshots = [{
         "report_id": r["report_id"], "count": r["count"], "reported_on": r["reported_on"], "settles_on": r["settles_on"],
         "definition": r["measurement_definition"], "selected": r is chosen,
@@ -82,6 +88,7 @@ def outcome_state(store: Store, req: Request, delivery_id: str, override_report_
         "definition": chosen["measurement_definition"],
         "snapshots": snapshots,
         "hidden_after_cutoff": n_hidden,
+        "override_ignored": ignored,
     }
 
 

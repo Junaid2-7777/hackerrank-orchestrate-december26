@@ -8,6 +8,21 @@ It also completes the row without asking the model again: every completed
 comparison visible at the cutoff gets an analyzed entry, every record a
 creative recommendation rests on is cited, and the rationale is put into
 client wording (limits in words, regions instead of scope IDs).
+
+The model's directives are checked against the records before they are used
+(`validate_directives`): IDs must belong to the case, a report override must
+name a signed, visible snapshot of that delivery's qualifying event, a unit
+value must be a figure the request states for that ad, and nothing may
+contradict a term parsed from the request.
+
+Problems come in three kinds. Blocking problems (allocations, eligibility,
+caps, budget, directives, unknown comparisons, empty fields) always reject the
+plan. Repairable problems (a citation or creative source the case cannot
+resolve, an empty citation detail) reject it once; on the next submission the
+offending entries are dropped and recorded in "dropped_refs". Prose problems
+(a record ID in the text that is not citable for the case) reject it until the
+last attempt, when the sentence that names the ID is removed and recorded in
+"dropped_text".
 """
 from __future__ import annotations
 
@@ -16,11 +31,12 @@ import math
 import re
 
 from . import offline
-from .data import Request, Store
-from .engine import Directives, fixed_option_sets, single_block_mode
+from .data import Request, Store, _id_key
+from .engine import Directives, fixed_option_sets, record_cap, single_block_mode
 from .evidence import build_pack, comparison_detail, decision_metrics, money, place, record_detail, standard_refs
-from .metrics import clean
-from .terms import _calendar_date, add_days, option_cost, option_fits_deadline
+from .metrics import clean, is_operational, outcome_state
+from .terms import (_calendar_date, add_days, option_cost, option_fits_deadline, requested_deliverables,
+                    says_subtract_incentive, stated_unit_values)
 
 OUTPUT_COLUMNS = [
     "case_id", "allocations_json", "unallocated_budget_usd", "decision_metrics_json",
@@ -139,6 +155,260 @@ def _amount(value, what: str) -> float:
 def _short(value, limit: int = 160) -> str:
     text = repr(value)
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+# -- the model's directives, checked against the records -------------------------------------------------
+
+
+def _number_in(text: str, value) -> bool:
+    """`value` is written in `text` as a number of its own ("228", "1,453"), not inside a longer number or an ID."""
+    if value is None:
+        return False
+    return any(abs(v - float(value)) < 1e-9 for v in numbers_in(text))
+
+
+def _amounts(values) -> str:
+    return ", ".join(money(v) for v in sorted(values)) or "none"
+
+
+def validate_directives(store: Store, req: Request, pack: dict, dv: Directives) -> list[str]:
+    """What is wrong with the model's own directives `dv`, given the pack built with them. Empty when every
+    directive is grounded in the records.
+
+    - IDs: every ad, scope and delivery a directive names belongs to the case (a report override may also name a
+      delivery of one of the case's completed comparisons)
+    - report_overrides: the report belongs to that delivery, counts the qualifying event, was reported by the
+      cutoff, is not an operational export, and is not older than the snapshot the default rules select unless the
+      question names its ID or its count
+    - unit_values: equal to a term parsed from the request when there is one; otherwise a figure the request
+      states for that ad (stated_unit_values) or the request's own outcome value
+    - subtract_incentive false: not when the terms say the value comes before the incentive or to subtract it
+    - shared caps and secondary overrides: never contradict a parsed term; a secondary override needs a pending
+      secondary and a cohort size the question states
+    - cap_overrides (old traces only): a case cell, and never above the cap the records give
+    """
+    problems: list[str] = []
+    cells = pack["cells"]
+    cell_keys = {(c["ad_id"], c["scope_id"]) for c in cells}
+    cell_ads = {c["ad_id"] for c in cells}
+    case_scopes = {s["scope_id"] for s in pack["scopes"]}
+    auto = pack["auto_terms"]["directives"]
+
+    def known_ad(ad: str, what: str) -> bool:
+        if ad in cell_ads:
+            return True
+        problems.append(f"{what} names {ad}, which has no delivery in this case's scopes")
+        return False
+
+    # unit values
+    auto_units = auto.get("unit_values", {})
+    for ad, value in dv.unit_values.items():
+        if not known_ad(ad, "unit_values"):
+            continue
+        if ad in auto_units:
+            if abs(value - auto_units[ad]) > EPS:
+                problems.append(f"unit_values gives {ad} {money(value)}, but the terms parsed from the request give "
+                                f"{money(auto_units[ad])}; send {money(auto_units[ad])} or leave it out")
+            continue
+        stated = stated_unit_values(store, req, ad)
+        allowed = stated | ({float(req.outcome_value_usd)} if req.outcome_value_usd is not None else set())
+        if not any(abs(value - a) <= EPS for a in allowed):
+            where = (f"the figures stated for {ad} are {_amounts(stated)}" if stated else
+                     f"no figure is stated for {ad}, so leave it out" + (f" and the request's {money(req.outcome_value_usd)} "
+                                                                         "outcome value applies" if req.outcome_value_usd is not None else ""))
+            problems.append(f"unit_values gives {ad} {money(value)}, which is not a figure the question or a limit in force "
+                            f"states for {ad} ({where})")
+    # subtract_incentive
+    if not dv.subtract_incentive and req.incentive_cost_usd and auto.get("subtract_incentive") is not False:
+        if auto.get("subtract_incentive") is True or says_subtract_incentive(store, req):
+            problems.append("subtract_incentive is false, but the terms state the value before the per-outcome incentive "
+                            "or say to subtract it; leave subtract_incentive out")
+    # shared caps
+    auto_caps = {frozenset(c["ad_ids"]): c for c in auto.get("shared_caps", [])}
+    for c in dv.shared_caps:
+        for ad in c["ad_ids"]:
+            known_ad(ad, "shared_caps")
+        parsed = auto_caps.get(frozenset(c["ad_ids"]))
+        if parsed is not None and abs(c["cap_usd"] - parsed["cap_usd"]) > EPS:
+            problems.append(f"the shared cap for {'+'.join(c['ad_ids'])} in force at the cutoff is {money(parsed['cap_usd'])} "
+                            f"(parsed from the question), not {money(c['cap_usd'])}; send {money(parsed['cap_usd'])} or leave it out")
+    # exclusions
+    for e in dv.exclude:
+        if not known_ad(e["ad_id"], "exclude"):
+            continue
+        sid = e.get("scope_id")
+        if sid and sid not in case_scopes:
+            problems.append(f"exclude names {sid}, which is not a scope of {req.case_id}")
+        elif sid and (e["ad_id"], sid) not in cell_keys:
+            problems.append(f"exclude names {e['ad_id']} in {sid}, where it has no delivery, so it changes nothing")
+    # cap overrides (no longer offered to the model; read for old traces)
+    by_cell = {(c["ad_id"], c["scope_id"]): c for c in cells}
+    for o in dv.cap_overrides:
+        cell = by_cell.get((o["ad_id"], o["scope_id"]))
+        if cell is None:
+            problems.append(f"cap_overrides names {o['ad_id']} in {o['scope_id']}, which is not a cell of this case")
+            continue
+        cap, sources = record_cap(cell)
+        if o["cap_usd"] > cap + EPS:
+            problems.append(f"cap_overrides can only lower a cap: {o['ad_id']} @ {o['scope_id']} is capped at {money(cap)} "
+                            f"({', '.join(sources) or 'no record'}), and {money(o['cap_usd'])} would raise it")
+    # report overrides
+    case_deliveries = {x["delivery"]["delivery_id"] for c in cells for x in c["deliveries"]}
+    cmp_deliveries = {did for cmp_ in pack["comparisons"] for arm in cmp_["arms"] for did in arm["delivery_ids"]}
+    for did, rid in dv.report_overrides.items():
+        if did not in case_deliveries | cmp_deliveries:
+            problems.append(f"report_overrides names {did}, which is not a delivery of this case or of its completed comparisons")
+            continue
+        report = next((r for r in store.outcomes_by_delivery.get(did, []) if r["report_id"] == rid), None)
+        if report is None:
+            problems.append(f"report_overrides gives {did} {rid}, which is not an outcome report of {did}")
+        elif report["event"] != req.success_event:
+            problems.append(f"report_overrides gives {did} {rid}, which counts {report['event']}, not the qualifying {req.success_event}")
+        elif report["reported_on"] > req.as_of:
+            problems.append(f"report_overrides gives {did} {rid}, which was reported after the cutoff")
+        elif is_operational(report["measurement_definition"]):
+            problems.append(f"report_overrides gives {did} {rid}, an operational export; it never replaces the signed qualifying count")
+        else:
+            default = outcome_state(store, req, did)
+            older = (report["reported_on"], _id_key(rid)) < (default["reported_on"] or "", _id_key(default["report_id"] or rid))
+            if rid != default["report_id"] and older and not (rid in req.question or _number_in(req.question, report["count"])):
+                problems.append(f"report_overrides gives {did} {rid}, which is older than {default['report_id']}, the latest signed "
+                                f"snapshot at the cutoff; an older snapshot governs only when the question names it")
+    named = " ".join(problems)
+    for c in cells:
+        for x in c["deliveries"]:
+            did, ignored = x["delivery"]["delivery_id"], x["outcome"].get("override_ignored")
+            if ignored and did not in named:
+                problems.append(f"report_overrides gives {did} {ignored}, which is not a visible snapshot of its qualifying event")
+    # secondary overrides
+    auto_secondary = auto.get("secondary_overrides", {})
+    question_numbers = numbers_in(req.question)
+    for did, o in dv.secondary_overrides.items():
+        if did not in case_deliveries:
+            problems.append(f"secondary_overrides names {did}, which is not a delivery of this case")
+            continue
+        parsed = auto_secondary.get(did)
+        if parsed is not None:
+            if (o["numerator"], o["denominator"]) != (parsed["numerator"], parsed["denominator"]):
+                problems.append(f"secondary_overrides gives {did} {o['numerator']}/{o['denominator']}, but the question's worst case "
+                                f"is {parsed['numerator']}/{parsed['denominator']}; send that or leave it out")
+            continue
+        state = next(x["secondary"] for c in cells for x in c["deliveries"] if x["delivery"]["delivery_id"] == did)
+        if state["status"] != "projected":
+            problems.append(f"secondary_overrides names {did}, whose selected secondary report is settled or missing; only a "
+                            "pending result can be projected")
+        elif float(o["denominator"]) not in question_numbers:
+            problems.append(f"secondary_overrides gives {did} a denominator of {o['denominator']}, which the question does not "
+                            "state; a projected secondary needs the cohort the question fixes")
+    return problems
+
+
+# -- record IDs written in the plan's text ---------------------------------------------------------------
+
+RECORD_ID = re.compile(r"\b(?:ad-limit|outcome-report|secondary-report|video-segment|ab-test|delivery|scope|case|ad)_\d+\b")
+
+
+def pack_ids(store: Store, pack: dict) -> set[str]:
+    """IDs the pack shows that resolve_source does not cover: the deliveries of completed comparisons (a refill
+    outside the case's scopes), their scopes and selected reports, and the peer ads."""
+    ids: set[str] = set()
+    for cmp_ in pack["comparisons"]:
+        for arm in cmp_["arms"]:
+            ids |= set(arm["delivery_ids"]) | set(arm["outcome_report_ids"]) | set(arm["secondary_report_ids"])
+            ids |= {store.deliveries[d]["scope_id"] for d in arm["delivery_ids"] if d in store.deliveries}
+    ids |= {p["ad"]["ad_id"] for p in pack["peers"]}
+    return ids
+
+
+def prose_id_problem(store: Store, req: Request, extra: set[str], token: str) -> str | None:
+    """Why a record ID written in the plan's text cannot be cited for this case, or None when it can."""
+    if token in extra:
+        return None
+    ok, why = resolve_source(store, req, token)
+    return None if ok else why
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+
+
+def check_prose(store: Store, req: Request, pack: dict, submission: dict, strip: bool) -> tuple[dict, list[str], list[str]]:
+    """Record IDs in the rationale, the comparisons' findings, decision rules, varied and held_fixed lists, and the
+    creative recommendations' text that the case cannot cite (another case's record, one reported after the cutoff).
+
+    Returns (submission, problems, dropped_text). With `strip`, nothing is a problem: each sentence or list item that
+    names such an ID is removed from a copy of the submission and recorded in dropped_text instead.
+    """
+    extra = pack_ids(store, pack)
+    problems: list[str] = []
+    dropped: list[str] = []
+    out = dict(submission)
+
+    def bad_ids(text: str) -> dict[str, str]:
+        found = {}
+        for token in dict.fromkeys(RECORD_ID.findall(text)):
+            why = prose_id_problem(store, req, extra, token)
+            if why:
+                found[token] = why
+        return found
+
+    def text_field(value, where: str):
+        text = _as_text(value)
+        bad = bad_ids(text)
+        if not bad:
+            return value
+        if not strip:
+            problems.extend(f"{where}: {why}; remove it or name a record from the pack" for why in bad.values())
+            return value
+        keep = []
+        for s in _sentences(text):
+            (dropped if any(t in s for t in bad) else keep).append(s)
+        return " ".join(keep)
+
+    def list_field(value, where: str):
+        items = _str_list(value)
+        if items is None:
+            return value
+        kept = []
+        for item in items:
+            bad = bad_ids(item)
+            if bad and strip:
+                dropped.append(item)
+                continue
+            if bad:
+                problems.extend(f"{where}: {why}; remove it or name a record from the pack" for why in bad.values())
+            kept.append(item)
+        return kept if strip else value
+
+    if "rationale" in submission:
+        out["rationale"] = text_field(submission.get("rationale"), "the rationale")
+    items, errors = _as_list(submission.get("comparisons"), "comparisons")
+    if not errors and items:
+        comparisons = []
+        for item in items:
+            if isinstance(item, dict):
+                item = dict(item)
+                label = f"comparison {item.get('comparison_id') or item.get('status') or ''}".strip()
+                for key in ("finding", "decision_rule"):
+                    if key in item:
+                        item[key] = text_field(item[key], f"the {label} {key.replace('_', ' ')}")
+                for key in ("varied", "held_fixed"):
+                    if key in item:
+                        item[key] = list_field(item[key], f"the {label} {key.replace('_', ' ')} list")
+            comparisons.append(item)
+        out["comparisons"] = comparisons
+    items, errors = _as_list(submission.get("creative_recommendations"), "creative_recommendations")
+    if not errors and items:
+        recs = []
+        for item in items:
+            if isinstance(item, dict):
+                item = dict(item)
+                for key in ("element", "proposed_change", "reference", "reason"):
+                    if key in item:
+                        item[key] = text_field(item[key], f"the creative recommendation's {key.replace('_', ' ')}")
+            recs.append(item)
+        out["creative_recommendations"] = recs
+    return out, problems, dropped
 
 
 def check_allocations(req: Request, pack: dict, allocations: list[dict]) -> list[str]:
@@ -413,47 +683,72 @@ def normalize_creative(store: Store, req: Request, raw) -> tuple[list[dict], lis
     return out, problems
 
 
-def assemble(store: Store, req: Request, submission: dict) -> dict:
-    """Build the output row for a submission and list what is wrong with it."""
-    problems: list[str] = []
+def assemble(store: Store, req: Request, submission: dict, drop_bad_refs: bool = False, strip_prose: bool = False) -> dict:
+    """Build the output row for a submission and list what is wrong with it.
+
+    result["problems"] lists everything that rejects the plan, made of result["blocking"], result["repairable"]
+    and result["prose_problems"]. With `drop_bad_refs`, repairable entries (a citation or creative source the
+    case cannot resolve, a citation without detail) are dropped instead and listed in result["dropped_refs"].
+    With `strip_prose`, each sentence that names a record ID the case cannot cite is removed instead and listed in
+    result["dropped_text"]. result["directives_valid"] is True when the model's directives parse and pass
+    validate_directives.
+    """
+    blocking: list[str] = []
+    repairable: list[str] = []
+    dropped_refs: list[dict] = []
     if not isinstance(submission, dict):
-        problems.append(f"the plan must be a JSON object, got {type(submission).__name__}")
+        blocking.append(f"the plan must be a JSON object, got {type(submission).__name__}")
         submission = {}
+    directives_valid = True
     try:
         dv = Directives.from_dict(submission.get("directives"))
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
-        problems.append(f"bad directives: {exc}")
+        blocking.append(f"bad directives: {exc}")
         dv = Directives()
+        directives_valid = False
     pack = build_pack(store, req, dv)
+    bad = validate_directives(store, req, pack, dv)
+    if bad:
+        directives_valid = False
+        blocking += [f"directives: {p}" for p in bad]
+    submission, prose, dropped_text = check_prose(store, req, pack, submission, strip_prose)
+
+    def repair(problem: str, source_id, why: str) -> None:
+        if drop_bad_refs:
+            dropped_refs.append({"source_id": source_id, "why": why})
+        else:
+            repairable.append(problem)
 
     allocations, p = normalize_allocations(submission.get("allocations"))
-    problems += p
-    problems += check_allocations(req, pack, allocations)
+    blocking += p
+    blocking += check_allocations(req, pack, allocations)
     spent = sum(a["allocation_usd"] for a in allocations)
     unallocated = clean(req.budget_usd - spent)
 
     soft: list[str] = []
     comparisons, p = normalize_comparisons(store, req, pack, submission.get("comparisons"), unallocated, soft)
-    problems += p
+    blocking += p
     comparisons, auto_added = add_missing_analyzed(store, req, pack, comparisons, unallocated)
     creative, p = normalize_creative(store, req, submission.get("creative_recommendations"))
-    problems += p
+    blocking += p
 
     refs = standard_refs(pack, allocations)
     seen = {r["source_id"] for r in refs}
     items, p = _as_list(submission.get("extra_evidence"), "extra_evidence")
-    problems += p
+    for problem in p:
+        repair(problem, None, problem)
     for item in items:
         if not isinstance(item, dict):
-            problems.append(f"extra_evidence entries must be objects with source_id and detail, got {_short(item)}")
+            problem = f"extra_evidence entries must be objects with source_id and detail, got {_short(item)}"
+            repair(problem, _short(item, 80), "not an object with source_id and detail")
             continue
         sid, detail = _as_id(item.get("source_id")) or "", _as_text(item.get("detail")).strip()
         ok, why = resolve_source(store, req, sid)
         if not ok:
-            problems.append(f"evidence reference rejected: {why}")
+            repair(f"evidence reference rejected: {why}", sid, why)
             continue
         if not detail:
-            problems.append(f"evidence reference {sid} needs a 'detail'")
+            repair(f"evidence reference {sid} needs a 'detail'", sid, "no detail")
             continue
         if sid in seen:
             for r in refs:
@@ -471,12 +766,16 @@ def assemble(store: Store, req: Request, submission: dict) -> dict:
         src = c.get("source_id")
         if src and src not in seen:
             ok, why = resolve_source(store, req, src)
-            if not ok:
-                problems.append(f"creative recommendation source rejected: {why}")
+            if ok:
+                refs.append({"source_id": src, "detail": record_detail(store, pack, src, c.get("reference"))
+                             or _creative_claim(c)})
+                seen.add(src)
+            elif drop_bad_refs:
+                c.pop("source_id")
+                dropped_refs.append({"source_id": src, "why": why})
+            else:
+                repairable.append(f"creative recommendation source rejected: {why}")
                 continue
-            refs.append({"source_id": src, "detail": record_detail(store, pack, src, c.get("reference"))
-                         or _creative_claim(c)})
-            seen.add(src)
         ad = c.get("ad_variant_id")
         if ad and ad not in seen and resolve_source(store, req, ad)[0]:
             refs.append({"source_id": ad, "detail": record_detail(store, pack, ad, c.get("reference")) or _creative_claim(c)})
@@ -484,7 +783,7 @@ def assemble(store: Store, req: Request, submission: dict) -> dict:
 
     rationale = tidy_rationale(store, " ".join(_as_text(submission.get("rationale")).split()))
     if not rationale:
-        problems.append("rationale is empty")
+        blocking.append("rationale is empty")
 
     row = {
         "case_id": req.case_id,
@@ -501,9 +800,150 @@ def assemble(store: Store, req: Request, submission: dict) -> dict:
     # "auto_added_comparisons": completed comparisons the plan left out, added as deterministic analyzed entries.
     # "soft_problems": things worth fixing that do not reject the plan (a test price that matches no offered option,
     # timing that could not be read).
-    return {"row": row, "problems": problems, "pack": pack, "allocations": allocations,
-            "unallocated": unallocated, "directives": dv.to_dict(), "auto_terms": pack["auto_terms"],
-            "auto_added_comparisons": auto_added, "soft_problems": soft}
+    return {"row": row, "problems": blocking + repairable + prose, "blocking": blocking, "repairable": repairable,
+            "prose_problems": prose, "dropped_refs": dropped_refs, "dropped_text": dropped_text, "pack": pack,
+            "allocations": allocations, "comparisons": comparisons, "creative": creative, "rationale": rationale,
+            "unallocated": unallocated, "directives": dv.to_dict(), "directives_valid": directives_valid,
+            "auto_terms": pack["auto_terms"], "auto_added_comparisons": auto_added, "soft_problems": soft}
+
+
+# -- completeness: one soft nudge before acceptance ----------------------------------------------------------
+
+_AMOUNT = r"\$\s?(\d[\d,]*(?:\.\d+)?)"
+UNALLOCATED_BEFORE = re.compile(_AMOUNT + r"\s+(?:(?:of\s+(?:the\s+)?(?:budget|balance|\$[\d,.]+)|is|are|stays?|remains?|left|kept|goes|"
+                                r"will\s+(?:stay|remain|be)|would\s+(?:stay|remain|be)|to\s+be|as)\s+){0,3}(?:unallocated|unspent|unbooked)\b", re.I)
+UNALLOCATED_AFTER = re.compile(r"\b(?:unallocated|unspent)(?:\s+(?:budget|balance|amount|funds|money))?\s*(?:is|of|at|:|=|stays\s+at|"
+                               r"remains\s+at|comes\s+to|totals?)\s*" + _AMOUNT, re.I)
+NOTHING_UNALLOCATED = re.compile(r"\b(?:nothing|no\s+(?:money|budget|dollars?))\s+(?:is\s+|stays\s+|remains\s+)?(?:left\s+)?unallocated\b"
+                                 r"|\bleaves?\s+nothing\s+unallocated\b", re.I)
+
+
+def unallocated_mentions(text: str) -> list[float]:
+    """Amounts a rationale states as unallocated: "$15 stays unallocated", "leaving $15 unallocated", "unallocated
+    balance of $15", or "nothing is left unallocated" (0)."""
+    text = str(text or "")
+    found = [float(m.group(1).replace(",", "")) for m in UNALLOCATED_BEFORE.finditer(text)]
+    found += [float(m.group(1).replace(",", "")) for m in UNALLOCATED_AFTER.finditer(text)]
+    found += [0.0 for _ in NOTHING_UNALLOCATED.finditer(text)]
+    return found
+
+
+def rationale_unallocated_mismatch(text: str, unallocated: float) -> list[float]:
+    """Stated unallocated amounts that disagree with the computed one. A whole-dollar amount within 50 cents of it
+    is a rounding, not a disagreement."""
+    out = []
+    for amount in unallocated_mentions(text):
+        if abs(amount - unallocated) <= 0.01 or (amount == int(amount) and abs(amount - unallocated) < 0.5):
+            continue
+        out.append(amount)
+    return out
+
+
+def soft_checks(store: Store, req: Request, result: dict) -> list[str]:
+    """What an otherwise acceptable plan still seems to miss. Sent to the model once, as a nudge that does not
+    count as a failed attempt; the next submission is accepted whatever it changes.
+
+    - the question asks for a proposed test (terms.requested_deliverables), or prices one without a condition (the
+      pack's parsed test terms), and the plan has none
+    - a proposed test has no creative recommendation for the ad under test
+    - a creative recommendation gives a reference but no source_id
+    - the rationale states an unallocated amount that differs from the computed one
+    - the soft problems assemble found (a test price that matches no offered option, unreadable timing)
+    """
+    notes = list(result["soft_problems"])
+    proposed = [c for c in result["comparisons"] if c.get("status") == "proposed"]
+    creative = result["creative"]
+    asks = requested_deliverables(req)
+    asked = asks["test"]
+    if asked and not proposed:
+        notes.append(f"the question asks for a proposed test (\"{asked}\"): add one proposed comparison with a decision_rule "
+                     "on the primary metric and the secondary limit, and a creative_recommendation for the ad under test with a "
+                     "reference and its source_id")
+    elif result["pack"].get("test_terms") and not asks["conditional"] and not proposed:
+        notes.append("the request prices a test (see the parsed test pricing and timing): add one proposed comparison with "
+                     "estimated_cost_usd and a decision_rule on the primary metric and the secondary limit, and a "
+                     "creative_recommendation for the ad under test with a reference and its source_id, even when it does "
+                     "not fit the budget or the date")
+    campaign_ads = {a["ad_id"] for a in store.ads_by_campaign.get(req.campaign_id, [])}
+    recommended = {r.get("ad_variant_id") for r in creative}
+    for c in proposed:
+        text = " ".join(list(c.get("arms", [])) + list(c.get("varied", [])) + list(c.get("held_fixed", [])) + [str(c.get("decision_rule", ""))])
+        named = [a for a in dict.fromkeys(re.findall(r"\bad_\d+\b", text)) if a in campaign_ads]
+        if not creative or (named and not recommended & set(named)):
+            target = " or ".join(named) if named else "the ad under test"
+            notes.append(f"the proposed test has no matching creative_recommendation: add one for {target} with a reference "
+                         "(timestamp range, image detail or copy line) and its source_id")
+            break
+    for r in creative:
+        if str(r.get("reference", "")).strip() and not r.get("source_id"):
+            notes.append(f"the creative recommendation for {r.get('ad_variant_id') or 'the new creative'} gives a reference but "
+                         "no source_id; set source_id to the record that supports it (a video segment, the ad or a limit)")
+    wrong = rationale_unallocated_mismatch(result["rationale"], result["unallocated"])
+    if wrong:
+        notes.append(f"the rationale says {money(wrong[0])} is unallocated, but the plan leaves {money(result['unallocated'])} "
+                     "(the budget minus the allocations; a proposed test's cost is reported in its comparison and never deducted)")
+    return notes
+
+
+def test_budget_notes(result: dict) -> list[str]:
+    """For the nudge: what each priced proposed test costs against the money the plan leaves unallocated."""
+    out = []
+    for c in result["comparisons"]:
+        if c.get("status") == "proposed" and "estimated_cost_usd" in c:
+            verdict = "fits" if c.get("fits_budget") else "does not fit"
+            out.append(f"the proposed test costs {money(c['estimated_cost_usd'])} against the {money(result['unallocated'])} this plan "
+                       f"leaves unallocated, so it {verdict} the budget; the rationale should say the same")
+    return out
+
+
+test_budget_notes.__test__ = False      # not a pytest test, although its name starts with "test"
+
+
+# -- salvage from a rejected plan --------------------------------------------------------------------------
+
+
+def salvage(store: Store, req: Request, pack: dict, submission) -> tuple[list[dict], list[dict]]:
+    """The parts of a rejected submission that do not depend on its allocations and are valid on their own: each
+    comparison that normalizes without a problem, and each creative recommendation whose fields and source are
+    valid, in both cases with no record ID in their text that the case cannot cite. Returned as sent."""
+    if not isinstance(submission, dict):
+        return [], []
+    unallocated = pack["baseline"]["unallocated_budget_usd"]
+    comparisons, creative = [], []
+    items, errors = _as_list(submission.get("comparisons"), "comparisons")
+    for item in [] if errors else items:
+        if not isinstance(item, dict):
+            continue
+        _, prose, _ = check_prose(store, req, pack, {"comparisons": [item]}, False)
+        _, problems = normalize_comparisons(store, req, pack, [item], unallocated)
+        if not prose and not problems:
+            comparisons.append(item)
+    items, errors = _as_list(submission.get("creative_recommendations"), "creative_recommendations")
+    for item in [] if errors else items:
+        if not isinstance(item, dict):
+            continue
+        _, prose, _ = check_prose(store, req, pack, {"creative_recommendations": [item]}, False)
+        entries, problems = normalize_creative(store, req, [item])
+        source = entries[0].get("source_id") if entries else None
+        if not prose and not problems and (not source or resolve_source(store, req, source)[0]):
+            creative.append(item)
+    return comparisons, creative
+
+
+def salvaged_submission(store: Store, req: Request, base: dict, rejected) -> tuple[dict, dict]:
+    """The fallback submission `base` (offline.submission: the baseline booking and its templated rationale) with
+    what `salvage` keeps from the rejected submission: the model's analyzed entries replace the templated ones for
+    the same comparison, its proposed tests and creative recommendations are added. The rationale stays the
+    templated one, because the model's was written for other allocations."""
+    pack = build_pack(store, req, Directives.from_dict(base.get("directives")))
+    comparisons, creative = salvage(store, req, pack, rejected)
+    if not comparisons and not creative:
+        return base, {}
+    mine = {_as_id(c.get("comparison_id")) for c in comparisons if c.get("status") == "analyzed"}
+    merged = [c for c in base["comparisons"] if c.get("comparison_id") not in mine] + comparisons
+    out = {**base, "comparisons": merged, "creative_recommendations": list(base.get("creative_recommendations") or []) + creative}
+    info = {"comparisons": [c.get("comparison_id") or "proposed" for c in comparisons], "creative_recommendations": len(creative)}
+    return out, info
 
 
 # -- citation details and rationale wording -------------------------------------------------------------

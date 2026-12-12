@@ -268,19 +268,40 @@ class OpenAICompatBackend:
         return out
 
     def _cap_images(self, out: list[dict]) -> None:
-        """Keep only the newest images; older ones become a short note the model can act on."""
-        seen = 0
+        """Keep the newest images within the cap, one whole tool result at a time.
+
+        The newest tool result keeps its images (only cut if it alone holds more than the cap). An older result keeps
+        all of its images if they still fit, or none: a carousel or a frame sheet is never half shown. Each removed
+        image becomes a note that names the ad; it does not ask for a re-inspection, which would only push other
+        images out."""
+        groups: list[tuple[list, list[int]]] = []          # (parts, indices of one tool result), newest first
         for m in reversed(out):
-            if not isinstance(m.get("content"), list):
+            parts = m.get("content")
+            if not isinstance(parts, list):
                 continue
-            parts = m["content"]
-            for i in range(len(parts) - 1, -1, -1):
-                if parts[i].get("type") != "image_url":
-                    continue
-                seen += 1
-                if seen > self.max_images:
-                    parts[i] = {"type": "text", "text": "(An image shown earlier was removed to stay within the image limit. "
-                                                        "Call inspect_creative again if you need to see it.)"}
+            mine: list[list[int]] = [[]]
+            for i, part in enumerate(parts):
+                if part.get("type") == "text" and str(part.get("text", "")).startswith("Output of tool call") and mine[-1]:
+                    mine.append([])
+                mine[-1].append(i)
+            groups += [(parts, g) for g in reversed(mine) if g]
+        seen, newest = 0, True
+        for parts, group in groups:
+            images = [i for i in group if parts[i].get("type") == "image_url"]
+            if not images:
+                continue
+            if newest:
+                keep, newest = images[: self.max_images], False
+            else:
+                keep = images if seen + len(images) <= self.max_images else []
+            seen += len(keep)
+            texts = " ".join(str(parts[i].get("text", "")) for i in group if parts[i].get("type") == "text")
+            ad = re.search(r"\bad_\d+\b", texts)
+            note = (f"(An image{' of ' + ad.group(0) if ad else ''} shown earlier was removed to keep this request within "
+                    f"{self.max_images} images; the text above still describes it.)")
+            for i in images:
+                if i not in keep:
+                    parts[i] = {"type": "text", "text": note}
 
     # -- call -------------------------------------------------------------------
 

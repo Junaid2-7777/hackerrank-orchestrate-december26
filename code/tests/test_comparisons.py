@@ -16,7 +16,7 @@ from adplan.agent import AgentConfig, Planner  # noqa: E402
 from adplan.data import Store  # noqa: E402
 from adplan.evidence import EXCLUDED_INELIGIBLE, build_pack, render_pack  # noqa: E402
 from adplan.verify import assemble, normalize_comparisons  # noqa: E402
-from test_adplan import FakeClient, tool_use  # noqa: E402
+from test_adplan import FakeClient, complete_plan, tool_use  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -116,8 +116,8 @@ def test_added_entry_sits_with_the_analyzed_ones_and_never_duplicates(store):
 
 def test_trace_records_the_added_comparisons(store):
     req = store.requests["case_01"]
-    plan = offline.submission(store, req)
-    plan["comparisons"] = []
+    plan = complete_plan(store, "case_01")
+    plan["comparisons"] = [c for c in plan["comparisons"] if c["status"] == "proposed"]
     client = FakeClient([[tool_use("submit_plan", plan, 1)]])
     trace = Planner(store, AgentConfig(provider="anthropic", model="fake-model", refusal_fallbacks=False), client=client).run_case(req)
     assert trace["mode"] == "agent" and trace["stop"] == "submitted"

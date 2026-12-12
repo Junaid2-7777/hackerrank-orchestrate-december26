@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 from .data import Request, Store
+from .engine import Directives
 from .evidence import build_pack, limit_phrase, money, place, scope_place
 from .metrics import clean
 
@@ -61,8 +62,11 @@ def analyzed_entry(req: Request, cmp_: dict) -> dict:
     }
 
 
-def submission(store: Store, req: Request) -> dict:
-    pack = build_pack(store, req)
+def submission(store: Store, req: Request, directives: Directives | dict | None = None) -> dict:
+    """The baseline booking under the default rules, the parsed terms and `directives` (the agent's last valid
+    directives when this is its fallback), with templated comparisons and rationale."""
+    dv = directives if isinstance(directives, Directives) else Directives.from_dict(directives)
+    pack = build_pack(store, req, dv)
     allocations = pack["baseline"]["allocations"]
     cells = {(c["ad_id"], c["scope_id"]): c for c in pack["cells"]}
 
@@ -96,6 +100,6 @@ def submission(store: Store, req: Request) -> dict:
         parts.append(f"{money(left)} stays unallocated because the booking options are fixed and cannot be prorated.")
     elif left:
         parts.append(f"{money(left)} stays unallocated because the remaining caps or evidence do not support more spend.")
-    return {"directives": {}, "allocations": [{"ad_variant_id": a["ad_variant_id"], "scope_id": a["scope"]["scope_id"],
+    return {"directives": dv.non_default(), "allocations": [{"ad_variant_id": a["ad_variant_id"], "scope_id": a["scope"]["scope_id"],
                                                "allocation_usd": a["allocation_usd"]} for a in allocations],
             "creative_recommendations": [], "comparisons": comparisons, "extra_evidence": [], "rationale": " ".join(parts)}

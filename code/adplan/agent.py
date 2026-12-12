@@ -23,10 +23,10 @@ from . import creative, offline
 from .backends import default_model, error_classes, make_backend, resolve_provider
 from .data import REPO_ROOT, Request, Store
 from .engine import Directives
-from .evidence import (BOOKING_RULES, TERMS_HEADING, TEST_TERMS_HEADING, build_pack, render_cells, render_pack, render_terms,
-                       render_test_terms, render_ties)
+from .evidence import (BOOKING_RULES, TERMS_HEADING, TEST_TERMS_HEADING, build_pack, checklist, render_cells, render_pack,
+                       render_terms, render_test_terms, render_ties)
 from .prompts import SYSTEM_PROMPT, user_prompt
-from .verify import _as_id, assemble
+from .verify import _as_id, assemble, dumps, salvaged_submission, soft_checks, test_budget_notes, validate_directives
 
 DIRECTIVE_ERRORS = (KeyError, TypeError, ValueError, AttributeError, OverflowError)
 REASONING_CHARS = 4000
@@ -61,9 +61,11 @@ class AgentConfig:
 
 DIRECTIVES_SCHEMA = {
     "type": "object",
-    "description": "Request-specific adjustments to the default rules. Omit any you do not need.",
+    "description": "Request-specific adjustments to the default rules. Omit any you do not need; send {} for none.",
+    "additionalProperties": False,
     "properties": {
-        "unit_values": {"type": "object", "description": "ad_id -> USD value per qualifying outcome, for net_value requests that give per-ad terms.",
+        "unit_values": {"type": "object", "description": "ad_id -> USD value per qualifying outcome, for net_value requests that give "
+                                                         "per-ad terms: the figure the question or a limit in force states for that ad.",
                         "additionalProperties": {"type": "number"}},
         "subtract_incentive": {"type": "boolean", "description": "False when the stated unit values already reflect incentives or credits. Default true."},
         "min_confirmed_outcomes": {"type": "integer", "description": "Do not fund a cell with fewer confirmed qualifying outcomes than this."},
@@ -73,9 +75,6 @@ DIRECTIVES_SCHEMA = {
         "exclude": {"type": "array", "items": {"type": "object", "properties": {
             "ad_id": {"type": "string"}, "scope_id": {"type": "string", "description": "Omit to exclude the ad in every scope."},
             "reason": {"type": "string"}}, "required": ["ad_id", "reason"]}},
-        "cap_overrides": {"type": "array", "items": {"type": "object", "properties": {
-            "ad_id": {"type": "string"}, "scope_id": {"type": "string"}, "cap_usd": {"type": "number"}, "reason": {"type": "string"}},
-            "required": ["ad_id", "scope_id", "cap_usd", "reason"]}},
         "report_overrides": {"type": "object", "description": "delivery_id -> outcome report_id that governs that delivery.",
                              "additionalProperties": {"type": "string"}},
         "secondary_overrides": {
@@ -92,14 +91,18 @@ DIRECTIVES_SCHEMA = {
 TOOLS = [
     {
         "name": "inspect_creative",
-        "description": "Look at an ad's creative. Returns the copy and CTA, the image(s), or frames from the video with timestamps "
-                       "measured from the start of the original video. For a video, pass start_s and end_s to look at the portion that "
-                       "actually played in a delivery (see that delivery's video segments). Audio is not available.",
+        "description": "Look at an ad's creative. Returns the copy and CTA, the image, a labelled contact sheet of a carousel's "
+                       "cards, or frames from the video with timestamps measured from the start of the original video. For a video, "
+                       "pass start_s and end_s to look at the portion that actually played in a delivery (see that delivery's video "
+                       "segments). Audio is not available.",
         "input_schema": {"type": "object", "properties": {
             "ad_id": {"type": "string"},
             "start_s": {"type": "number", "description": "Window start in seconds. Default 0."},
             "end_s": {"type": "number", "description": "Window end in seconds. Default: end of the video."},
-            "frames": {"type": "integer", "description": "How many frames to sample in the window, 1 to 8. Default 6."}},
+            "frames": {"type": "integer", "description": "How many frames to sample in the window, 1 to 8. Default 6."},
+            "cards": {"type": "array", "items": {"type": "integer"},
+                      "description": "For an ad with several images (a carousel): up to 3 card numbers (1 = first) to see at full "
+                                     "size. Without it, all cards come back as one labelled contact sheet."}},
             "required": ["ad_id"]},
     },
     {
@@ -118,7 +121,9 @@ TOOLS = [
         "name": "submit_plan",
         "description": "Submit the final plan. The harness validates it against the records. If it returns problems, fix them and submit again.",
         "input_schema": {"type": "object", "properties": {
-            "directives": DIRECTIVES_SCHEMA,
+            "directives": {**DIRECTIVES_SCHEMA,
+                           "description": "Repeat every directive you rely on; submit_plan does not remember recompute_plan. "
+                                          "Send {} when the default rules and the parsed terms are all you need."},
             "allocations": {"type": "array", "description": "Funded placements. Empty when nothing should be booked.", "items": {
                 "type": "object", "properties": {"ad_variant_id": {"type": "string"}, "scope_id": {"type": "string"},
                                                  "allocation_usd": {"type": "number"}},
@@ -146,7 +151,7 @@ TOOLS = [
             "extra_evidence": {"type": "array", "items": {"type": "object", "properties": {
                 "source_id": {"type": "string"}, "detail": {"type": "string"}}, "required": ["source_id", "detail"]}},
             "rationale": {"type": "string"}},
-            "required": ["allocations", "creative_recommendations", "comparisons", "extra_evidence", "rationale"]},
+            "required": ["directives", "allocations", "creative_recommendations", "comparisons", "extra_evidence", "rationale"]},
     },
 ]
 
@@ -285,24 +290,10 @@ class Planner:
             return "The tool arguments were not valid JSON. Call the tool again with a complete JSON object.", True, {"error": "invalid JSON arguments"}
         if name == "inspect_creative":
             blocks, summary = creative.inspect(self.store, req.campaign_id, _as_id(args.get("ad_id")) or "", args.get("start_s"),
-                                               args.get("end_s"), args.get("frames"))
+                                               args.get("end_s"), args.get("frames"), args.get("cards"))
             return blocks, "error" in summary, summary
         if name == "recompute_plan":
-            try:
-                dv = Directives.from_dict(args.get("directives"))
-            except DIRECTIVE_ERRORS as exc:
-                return f"Bad directives: {exc}", True, {"error": str(exc)}
-            pack = build_pack(self.store, req, dv)
-            terms = render_terms(pack)
-            text = "\n".join([f"{TERMS_HEADING}:"] + terms + [""]) + "\n" if terms else ""
-            booking = "Greedy booking" if pack["baseline"]["mode"] == "greedy" else f"Booking ({BOOKING_RULES[pack['baseline']['mode']]})"
-            text += (f"Metric table with these directives:\n{render_cells(pack)}\n\n{booking}: {pack['baseline']['allocations']}; "
-                     f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
-            text += "".join(f"\n{line}" for line in render_ties(pack))
-            tests = render_test_terms(pack)
-            if tests:
-                text += f"\n\n{TEST_TERMS_HEADING}:\n" + "\n".join(tests)
-            return text, False, {"directives": dv.to_dict(), "allocations": pack["baseline"]["allocations"]}
+            return self._recompute(req, args, state)
         if name == "calculate":
             try:
                 value = calculate(str(args.get("expression", "")))
@@ -310,15 +301,122 @@ class Planner:
                 return f"Could not evaluate: {exc}", True, {"error": str(exc)}
             return str(value), False, {"result": value}
         if name == "submit_plan":
-            result = assemble(self.store, req, args)
-            state["last"] = result
-            if result["problems"]:
-                state["attempts"] += 1
-                listing = "\n".join(f"- {p}" for p in result["problems"])
-                return (f"The plan was not accepted. Fix these and call submit_plan again:\n{listing}"), True, {"problems": result["problems"]}
-            state["final"] = result
-            return "Plan accepted.", False, {"accepted": True}
+            return self._submit(req, args, state)
         return f"Unknown tool {name}", True, {"error": "unknown tool"}
+
+    def _recompute(self, req: Request, args: dict, state: dict) -> tuple[str, bool, dict]:
+        """The metric table and booking under the model's directives. Directives that fail validation are not applied
+        and come back as problems. Valid ones are remembered: submit_plan without a directives key uses them first."""
+        try:
+            dv = Directives.from_dict(args.get("directives"))
+        except DIRECTIVE_ERRORS as exc:
+            return f"Bad directives: {exc}", True, {"error": str(exc)}
+        pack = build_pack(self.store, req, dv)
+        problems = validate_directives(self.store, req, pack, dv)
+        if problems:
+            listing = "\n".join(f"- {p}" for p in problems)
+            return (f"These directives were not applied. Fix them and call recompute_plan again:\n{listing}", True,
+                    {"directives": dv.to_dict(), "problems": problems})
+        applied = dv.non_default()
+        state["carried"] = dv.to_dict() if applied else None
+        state["valid_directives"] = dv.to_dict()
+        text = f"Applied directives: {dumps(applied) if applied else 'none (the default rules)'}\n\n"
+        terms = render_terms(pack)
+        if terms:
+            text += "\n".join([f"{TERMS_HEADING}:"] + terms) + "\n\n"
+        booking = "Greedy booking" if pack["baseline"]["mode"] == "greedy" else f"Booking ({BOOKING_RULES[pack['baseline']['mode']]})"
+        text += (f"Metric table with these directives:\n{render_cells(pack)}\n\n{booking}: {pack['baseline']['allocations']}; "
+                 f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
+        text += "".join(f"\n{line}" for line in render_ties(pack))
+        tests = render_test_terms(pack)
+        if tests:
+            text += f"\n\n{TEST_TERMS_HEADING}:\n" + "\n".join(tests)
+        return text, False, {"directives": dv.to_dict(), "allocations": pack["baseline"]["allocations"]}
+
+    def _submit(self, req: Request, args: dict, state: dict) -> tuple[str, bool, dict]:
+        """Check a submitted plan.
+
+        - Directives: without a directives key, the directives of the last successful recompute_plan are tried first,
+          then none; the first version with no problem is used. An explicit {} means none.
+        - Blocking problems reject the plan and count as an attempt. Repairable ones (citations the case cannot
+          resolve) reject it once; after that they are dropped. Record IDs in the text the case cannot cite reject it
+          until the last attempt, when the sentences naming them are removed.
+        - A plan with no problem gets one soft nudge per case when it seems to miss something the question asks for
+          (verify.soft_checks). The nudge is not an attempt, and the next submission is accepted.
+        """
+        cfg = self.config
+        for key, default in (("attempts", 0), ("carried", None), ("valid_directives", None), ("repair_warned", False),
+                             ("soft_nudged", False), ("pending", None)):
+            state.setdefault(key, default)
+        state["last_submission"] = args
+        last_try = state["attempts"] + 1 >= cfg.max_submit_attempts
+        options = {"drop_bad_refs": state["repair_warned"] or last_try, "strip_prose": last_try}
+        carried = state["carried"] if "directives" not in args else None
+        if carried:
+            result, source = assemble(self.store, req, {**args, "directives": carried}, **options), "recompute_plan"
+            if result["problems"]:
+                plain = assemble(self.store, req, args, **options)
+                if not plain["problems"]:
+                    result, source = plain, None
+        else:
+            result, source = assemble(self.store, req, args, **options), None
+        state["last"] = result
+        if result["directives_valid"]:
+            state["valid_directives"] = result["directives"]
+        summary: dict = {}
+        preface = ""
+        if source:
+            summary["directives_from"] = source
+            preface = (f"Your submit_plan had no directives, so the directives of your last recompute_plan were applied: "
+                       f"{dumps(Directives.from_dict(carried).non_default())}.\n")
+        if result["problems"]:
+            state["attempts"] += 1
+            listing = "\n".join(f"- {p}" for p in result["problems"])
+            text = f"{preface}The plan was not accepted. Fix these and call submit_plan again:\n{listing}"
+            if result["repairable"]:
+                state["repair_warned"] = True
+                text += ("\nCitations and creative sources the case cannot resolve are dropped if you resubmit them unchanged.")
+            return text, True, {**summary, "problems": result["problems"]}
+        try:
+            notes = [] if state["soft_nudged"] else soft_checks(self.store, req, result)
+            budget_notes = test_budget_notes(result) if notes else []
+        except Exception as exc:  # noqa: BLE001 - the nudge is advisory; a plan that passed every check stands
+            notes, budget_notes = [], []
+            summary["soft_check_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        if notes:
+            state["soft_nudged"] = True
+            state["pending"] = result
+            state["nudge"] = notes
+            listing = "\n".join(f"- {n}" for n in notes + budget_notes)
+            text = (f"{preface}Almost accepted. The plan passes every check, but it seems to miss this:\n{listing}\n"
+                    "Add what is missing and call submit_plan again, or resubmit unchanged if it does not apply. This note "
+                    "comes once and does not count as a failed attempt.")
+            return text, True, {**summary, "soft_nudge": notes}
+        state["final"] = result
+        for key in ("dropped_refs", "dropped_text"):
+            if result[key]:
+                summary[key] = result[key]
+        return f"{preface}Plan accepted.", False, {**summary, "accepted": True}
+
+    def _fallback(self, req: Request, state: dict) -> tuple[dict, dict]:
+        """The row when no plan was accepted: the baseline booking under the agent's last valid directives, with its
+        templated rationale, plus the comparisons and creative recommendations of the last submission that are valid
+        on their own (verify.salvage). Each step falls back to a plainer row if it has a problem."""
+        directives = state.get("valid_directives")
+        used = Directives.from_dict(directives).non_default() if directives else {}
+        base = offline.submission(self.store, req, directives)
+        try:
+            salvaged, info = salvaged_submission(self.store, req, base, state.get("last_submission"))
+        except Exception as exc:  # noqa: BLE001 - salvage is best effort; the baseline row must still be written
+            salvaged, info = base, {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        result = assemble(self.store, req, salvaged)
+        if result["problems"] and salvaged is not base:
+            result, info = assemble(self.store, req, base), {}
+        if result["problems"] and used:
+            result, info, used = assemble(self.store, req, offline.submission(self.store, req)), {}, {}
+        if used:
+            info = {**info, "directives": used}
+        return result, info
 
     # -- one case -------------------------------------------------------------
 
@@ -329,8 +427,9 @@ class Planner:
         trace = {"case_id": req.case_id, "mode": "agent", "provider": cfg.provider, "model": cfg.model, "effort": cfg.effort,
                  "prompt_fingerprint": self.fingerprint, "steps": retrieval_steps(req, pack),
                  "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}
-        messages: list[dict] = [{"role": "user", "content": user_prompt(req, render_pack(pack))}]
-        state = {"final": None, "last": None, "attempts": 0}
+        messages: list[dict] = [{"role": "user", "content": user_prompt(req, render_pack(pack), checklist(pack))}]
+        state = {"final": None, "last": None, "attempts": 0, "carried": None, "valid_directives": None, "repair_warned": False,
+                 "soft_nudged": False, "pending": None, "nudge": [], "last_submission": None}
         nudged = False
         stop = "max_turns"
         fatal_errors, soft_errors = error_classes()
@@ -398,13 +497,25 @@ class Planner:
         if state["final"] is not None:
             result = state["final"]
             trace["problems"] = []
+        elif state["pending"] is not None:
+            # The plan passed every check and only got the soft nudge, which was never answered with an accepted plan.
+            result = state["pending"]
+            trace["problems"] = []
+            trace["accepted_after_nudge"] = stop
         else:
-            # No accepted plan: book the deterministic baseline so the row is still valid.
-            result = assemble(self.store, req, offline.submission(self.store, req))
+            # No accepted plan: book the deterministic baseline so the row is still valid, keeping the parts of the
+            # last submission that do not depend on its allocations.
+            result, salvaged = self._fallback(req, state)
             trace["mode"] = "agent_fallback"
             trace["fallback_reason"] = stop
             trace["rejected_problems"] = state["last"]["problems"] if state["last"] else []
             trace["problems"] = result["problems"]
+            if salvaged:
+                trace["salvaged"] = salvaged
+        if state["nudge"]:
+            trace["soft_nudge"] = state["nudge"]
+        trace["dropped_refs"] = result.get("dropped_refs", [])
+        trace["dropped_text"] = result.get("dropped_text", [])
         trace["directives"] = result["directives"]
         trace["auto_terms"] = result["auto_terms"]
         trace["auto_added_comparisons"] = result["auto_added_comparisons"]

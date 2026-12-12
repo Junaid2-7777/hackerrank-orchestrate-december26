@@ -124,6 +124,14 @@ def _count(value, what: str) -> int:
     return int(number)
 
 
+def _usd(value, what: str) -> float:
+    """A cap or a unit value in dollars: finite and not negative."""
+    number = _number(value, what)
+    if number < 0:
+        raise ValueError(f"{what} must not be negative, got {value!r}")
+    return number
+
+
 def _secondary_overrides(value) -> dict[str, dict]:
     out = {}
     for k, v in _mapping(value, "secondary_overrides").items():
@@ -135,6 +143,13 @@ def _secondary_overrides(value) -> dict[str, dict]:
             raise ValueError(f"secondary_overrides[{k!r}] needs 0 <= numerator <= denominator and a denominator above 0")
         out[key] = {"numerator": num, "denominator": den, "basis": _text(v.get("basis"))}
     return out
+
+
+# Every key a directives object may carry. The model's tool schema offers the first seven; cap_overrides is read
+# only so old traces replay (it can only lower a cap), and fixed_options is only ever parsed from the question.
+MODEL_DIRECTIVE_KEYS = ("unit_values", "subtract_incentive", "min_confirmed_outcomes", "shared_caps", "exclude",
+                        "report_overrides", "secondary_overrides")
+DIRECTIVE_KEYS = MODEL_DIRECTIVE_KEYS + ("cap_overrides", "fixed_options")
 
 
 @dataclass
@@ -161,11 +176,17 @@ class Directives:
         """Parse directives from a tool call.
 
         Takes the object, or the same object as a JSON string. A field with the
-        wrong type, or a number that is not finite, raises ValueError naming the
-        field, so the model gets an error it can fix instead of a crash.
+        wrong type, a number that is not finite, a negative cap or unit value, or
+        a key that is not a directive (a misspelt "exclusions") raises ValueError
+        naming the field, so the model gets an error it can fix instead of a crash
+        or a directive that is silently dropped.
         """
         raw = _mapping(raw, "directives")
-        unit_values = {_ident(k, "unit_values key"): _number(v, f"unit_values[{k!r}]")
+        unknown = sorted(str(k) for k in raw if k not in DIRECTIVE_KEYS)
+        if unknown:
+            raise ValueError(f"unknown directive key(s) {', '.join(repr(k) for k in unknown)}; the directive keys are "
+                             f"{', '.join(MODEL_DIRECTIVE_KEYS)}")
+        unit_values = {_ident(k, "unit_values key"): _usd(v, f"unit_values[{k!r}]")
                        for k, v in _mapping(raw.get("unit_values"), "unit_values").items()}
         minimum = raw.get("min_confirmed_outcomes")
         shared_caps = []
@@ -174,7 +195,7 @@ class Directives:
             if c.get("cap_usd") is None:
                 raise ValueError(f"shared_caps[{i}] needs cap_usd")
             shared_caps.append({"ad_ids": _ident_list(c.get("ad_ids"), f"shared_caps[{i}].ad_ids"),
-                                "cap_usd": _number(c["cap_usd"], f"shared_caps[{i}].cap_usd"), "reason": _text(c.get("reason"))})
+                                "cap_usd": _usd(c["cap_usd"], f"shared_caps[{i}].cap_usd"), "reason": _text(c.get("reason"))})
         exclude = []
         for i, e in enumerate(_entries(raw.get("exclude"), "exclude")):
             if isinstance(e, str):                   # a bare ad ID
@@ -191,7 +212,7 @@ class Directives:
                 raise ValueError(f"cap_overrides[{i}] needs cap_usd")
             cap_overrides.append({"ad_id": _ident(c.get("ad_id"), f"cap_overrides[{i}].ad_id"),
                                   "scope_id": _ident(c.get("scope_id"), f"cap_overrides[{i}].scope_id"),
-                                  "cap_usd": _number(c["cap_usd"], f"cap_overrides[{i}].cap_usd"), "reason": _text(c.get("reason"))})
+                                  "cap_usd": _usd(c["cap_usd"], f"cap_overrides[{i}].cap_usd"), "reason": _text(c.get("reason"))})
         if _decoded(raw.get("fixed_options"), "fixed_options"):
             raise ValueError("fixed_options is read from the question by the harness; leave it out")
         return cls(
@@ -213,6 +234,12 @@ class Directives:
             "exclude": self.exclude, "cap_overrides": self.cap_overrides, "report_overrides": self.report_overrides,
             "secondary_overrides": self.secondary_overrides, "fixed_options": self.fixed_options,
         }
+
+    def non_default(self) -> dict:
+        """The fields that differ from the default rules, as to_dict writes them. Compared per key with the defaults,
+        so min_confirmed_outcomes 1 is kept (1 == True would drop it in a filter on falsy or True values)."""
+        base = Directives().to_dict()
+        return {k: v for k, v in self.to_dict().items() if v != base[k]}
 
 
 def limit_states(store: Store, req: Request, scope_id: str, ad_id: str) -> list[dict]:
@@ -335,10 +362,17 @@ def block_projection(cell: dict) -> int | None:
 
 
 def _cell_cap(cell: dict, dv: Directives) -> tuple[float, list[str]]:
-    """Largest spend the scope cap and the ad limit in force allow for this cell."""
+    """Largest spend the scope cap and the ad limit in force allow for this cell. A cap override can only lower
+    that cap: no directive raises a signed limit or opens a zero cap."""
+    cap, sources = record_cap(cell)
     for o in dv.cap_overrides:
-        if o["ad_id"] == cell["ad_id"] and o["scope_id"] == cell["scope_id"]:
-            return o["cap_usd"], ["directive"]
+        if o["ad_id"] == cell["ad_id"] and o["scope_id"] == cell["scope_id"] and o["cap_usd"] < cap:
+            cap, sources = o["cap_usd"], ["directive"]
+    return cap, sources
+
+
+def record_cap(cell: dict) -> tuple[float, list[str]]:
+    """The cell's cap from the records alone: the scope cap and the bounds of the ad limit in force."""
     cap, sources = math.inf, []
     scope = cell["scope"]
     if scope["max_spend_usd"] is not None:

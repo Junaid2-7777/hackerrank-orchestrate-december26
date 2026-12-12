@@ -1,4 +1,6 @@
-"""Creative inspection: images as-is, videos as timestamped frames (via ffmpeg)."""
+"""Creative inspection: a single image as-is, a carousel as one labelled contact sheet of its cards (or up to
+MAX_CARDS chosen cards at full size), videos as one contact sheet of timestamped frames (via ffmpeg). Every view
+fits in one or a few images, which matters for endpoints that cap the images in a request."""
 from __future__ import annotations
 
 import base64
@@ -20,6 +22,7 @@ CACHE_DIR = REPO_ROOT / ".cache" / "frames"
 MAX_SIDE = 768
 MAX_FRAMES = 8
 DEFAULT_FRAMES = 6
+MAX_CARDS = 3          # cards shown at full size in one call; the rest of a carousel is seen on its contact sheet
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
 
 _CLOCK = re.compile(r"(?:(\d+):)?(\d+):(\d+(?:\.\d*)?)")
@@ -149,9 +152,35 @@ def frame_at(path: Path, seconds: float) -> bytes | None:
     return data
 
 
-def contact_sheet(frames: list[tuple[float, bytes]], cell: int = 360) -> bytes:
-    """Tile frames into one JPEG, each labelled with its timestamp. Keeps a video to one image per call,
-    which matters for endpoints that cap the number of images in a request."""
+def parse_cards(value, count: int) -> list[int]:
+    """Card numbers (1 = first) from a list, one number, or text such as "1, 3". Each must be a card of the ad."""
+    if value is None or (isinstance(value, str) and not value.strip()) or value == []:
+        return []
+    if isinstance(value, str):
+        value = [v for v in re.split(r"[\s,;]+", value.strip().strip("[]")) if v]
+    if not isinstance(value, list):
+        value = [value]
+    cards = []
+    for v in value:
+        try:
+            if isinstance(v, bool):
+                raise ValueError
+            number = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"cards must be card numbers from 1 to {count}, got {v!r}") from None
+        if not math.isfinite(number) or number != int(number) or not 1 <= number <= count:
+            raise ValueError(f"cards must be card numbers from 1 to {count}, got {v!r}")
+        cards.append(int(number))
+    cards = list(dict.fromkeys(cards))
+    if len(cards) > MAX_CARDS:
+        raise ValueError(f"at most {MAX_CARDS} cards can be shown at full size in one call, got {len(cards)}")
+    return cards
+
+
+def contact_sheet(frames: list[tuple[float | str, bytes]], cell: int = 360) -> bytes:
+    """Tile frames into one JPEG. A float label is a timestamp ("#1  00:03.5"); a string label is written as given
+    ("card 2 (...-02.jpg)"). Keeps a video or a carousel to one image per call, which matters for endpoints that cap
+    the number of images in a request."""
     tiles = []
     for t, data in frames:
         img = Image.open(io.BytesIO(data)).convert("RGB")
@@ -171,7 +200,8 @@ def contact_sheet(frames: list[tuple[float, bytes]], cell: int = 360) -> bytes:
     for i, (t, im) in enumerate(tiles):
         x, y = (i % cols) * (tw + 4), (i // cols) * (th + label_h + 4)
         draw.rectangle([x, y, x + tw - 1, y + label_h - 1], fill="black")
-        draw.text((x + 6, y + 3), f"#{i + 1}  {_stamp(t)}", fill="white", font=font)
+        label = t if isinstance(t, str) else f"#{i + 1}  {_stamp(t)}"
+        draw.text((x + 6, y + 3), label, fill="white", font=font)
         sheet.paste(im, (x, y + label_h))
     buf = io.BytesIO()
     sheet.save(buf, format="JPEG", quality=82)
@@ -182,9 +212,18 @@ def _stamp(seconds: float) -> str:
     return f"{int(seconds // 60):02d}:{seconds % 60:06.3f}".rstrip("0").rstrip(".")
 
 
+def _card_label(n: int, name: str, width: int = 30) -> str:
+    short = name if len(name) <= width else "..." + name[-(width - 3):]
+    return f"card {n} ({short})"
+
+
 def inspect(store: Store, campaign_id: str, ad_id: str, start_s: float | None = None, end_s: float | None = None,
-            frames: int | None = None) -> tuple[list[dict], dict]:
-    """Content blocks showing the ad's creative, plus a small summary for the trace."""
+            frames: int | None = None, cards=None) -> tuple[list[dict], dict]:
+    """Content blocks showing the ad's creative, plus a small summary for the trace.
+
+    A video is one contact sheet of frames. An ad with several images (a carousel) is one contact sheet with each
+    card labelled "card N (file)", or, with `cards`, those cards (at most MAX_CARDS) at full size. A single image is
+    shown as it is."""
     ad = store.ads.get(ad_id)
     if ad is None or ad["campaign_id"] != campaign_id:
         return [{"type": "text", "text": f"{ad_id} is not an ad of {campaign_id}."}], {"error": "unknown ad"}
@@ -199,9 +238,23 @@ def inspect(store: Store, campaign_id: str, ad_id: str, start_s: float | None = 
     if not paths:
         blocks.append({"type": "text", "text": "This ad has no image or video. It ran as text only."})
         return blocks, summary
+    stills = [p for p in paths if p.suffix.lower() not in VIDEO_SUFFIXES]
+    try:
+        chosen = parse_cards(cards, len(stills)) if len(stills) > 1 else []
+    except ValueError as exc:
+        return [{"type": "text", "text": f"{exc}. Call inspect_creative again without cards to see every card on one sheet."}], \
+            {"ad_id": ad_id, "error": str(exc)}
+    if len(stills) > 1:
+        summary["cards"] = chosen or list(range(1, len(stills) + 1))
+    carousel_done = False
     for path in paths:
         rel = path.relative_to(store.dataset).as_posix()
         summary["media"].append(rel)
+        if len(stills) > 1 and path in stills:
+            if not carousel_done:
+                blocks += _carousel_blocks(store, stills, chosen)
+                carousel_done = True
+            continue
         if not path.exists():
             blocks.append({"type": "text", "text": f"Media file {rel} is missing."})
             continue
@@ -236,3 +289,33 @@ def inspect(store: Store, campaign_id: str, ad_id: str, start_s: float | None = 
             blocks.append({"type": "text", "text": f"Image {rel}:"})
             blocks.append(_jpeg_block(_shrink(path.read_bytes())))
     return blocks, summary
+
+
+def _carousel_blocks(store: Store, stills: list[Path], chosen: list[int]) -> list[dict]:
+    """A carousel: the chosen cards at full size, or every card on one labelled contact sheet."""
+    names = [p.name for p in stills]
+    if chosen:
+        blocks: list[dict] = []
+        for n in chosen:
+            path = stills[n - 1]
+            if not path.exists():
+                blocks.append({"type": "text", "text": f"Card {n} ({names[n - 1]}) is missing."})
+                continue
+            blocks.append({"type": "text", "text": f"Card {n} of {len(stills)} ({names[n - 1]}):"})
+            blocks.append(_jpeg_block(_shrink(path.read_bytes())))
+        return blocks
+    tiles, missing = [], []
+    for n, path in enumerate(stills, 1):
+        try:
+            tiles.append((_card_label(n, path.name), _shrink(path.read_bytes())))
+        except (OSError, ValueError):
+            missing.append(f"card {n} ({path.name})")
+    listing = "; ".join(f"card {n} = {name}" for n, name in enumerate(names, 1))
+    text = (f"Carousel of {len(stills)} cards in one contact sheet, read left to right, top to bottom: {listing}. "
+            f"Pass cards (up to {MAX_CARDS} numbers) to see cards at full size.")
+    if missing:
+        text += f" Could not be read: {', '.join(missing)}."
+    blocks = [{"type": "text", "text": text}]
+    if tiles:
+        blocks.append(_jpeg_block(contact_sheet(tiles, cell=384)))
+    return blocks

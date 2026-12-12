@@ -236,12 +236,14 @@ def test_recompute_plan_shows_the_parsed_terms(store):
     req = store.requests["case_82"]
     planner = Planner(store, AgentConfig(provider="anthropic", model="fake-model", refusal_fallbacks=False), client=FakeClient([]))
     state = {"final": None, "last": None, "attempts": 0}
+    # A directive that contradicts a parsed term is not applied: it comes back as a problem naming the parsed value.
     text, is_error, summary = planner._run_tool(
         req, "recompute_plan", {"directives": {"shared_caps": [{"ad_ids": ["ad_135", "ad_136"], "cap_usd": 133}]}}, state)
-    assert not is_error and text.startswith(TERMS_HEADING)
-    assert "$110" in text and "Your directive was replaced: shared cap for ad_135+ad_136: $133 replaced by the parsed $110." in text
-    assert "'allocation_usd': 38" in text
+    assert is_error and "in force at the cutoff is $110 (parsed from the question), not $133" in text
     # The trace summary keeps what the model sent.
     assert summary["directives"]["shared_caps"][0]["cap_usd"] == 133
+    text, is_error, summary = planner._run_tool(req, "recompute_plan", {"directives": {}}, state)
+    assert not is_error and text.startswith("Applied directives: none (the default rules)")
+    assert f"{TERMS_HEADING}:" in text and "$110" in text and "'allocation_usd': 38" in text
     plain, _, _ = planner._run_tool(store.requests["case_01"], "recompute_plan", {"directives": {}}, state)
-    assert plain.startswith("Metric table with these directives:")
+    assert plain.startswith("Applied directives: none (the default rules)\n\nMetric table with these directives:")

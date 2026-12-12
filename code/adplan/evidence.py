@@ -11,9 +11,10 @@ import datetime as dt
 import re
 
 from .data import Request, Store, _id_key
-from .engine import Directives, block_projection, build_cells, efficiency, fixed_option_sets, metric_row, plan_booking
+from .engine import Directives, block_projection, block_score, build_cells, efficiency, fixed_option_sets, metric_row, plan_booking
 from .metrics import clean, funnel_states, meets, primary_value, visible
-from .terms import FLAG_TAGS, _current_limits, auto_directives, merge, option_cost, option_fits_deadline, test_terms
+from .terms import (FLAG_TAGS, _current_limits, auto_directives, merge, option_cost, option_fits_deadline, requested_deliverables,
+                    test_terms)
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -233,9 +234,46 @@ def _fmt_seconds(ms: int) -> str:
     return f"{ms / 1000:.3f}".rstrip("0").rstrip(".") + "s"
 
 
+def _rank_text(req: Request, cell: dict, mode: str, dv: Directives) -> str:
+    """The key the booking ranks a fundable cell by, as the model should quote it."""
+    if mode == "single_block":
+        n = block_projection(cell)
+        if req.objective == "max_confirmed_outcomes":
+            return f"block projects {n} outcomes"
+        if req.objective == "cost_per_outcome":
+            return f"block projects {money(cell['block_usd'] / n)} per outcome" if n else "block projects no outcome"
+        net = primary_value(req, cell["block_usd"], n, dv.unit_values.get(cell["ad_id"]), dv.subtract_incentive)
+        return f"block projects net value {money(net)}"
+    key = efficiency(req, cell)
+    if req.objective == "cost_per_outcome":
+        return f"cost per outcome {money(-key)}"
+    if req.objective == "net_value":
+        return f"net value per historical $ {clean(key)}"
+    return f"confirmed outcomes per historical $ {clean(key, 4)}"
+
+
+def booking_ranks(pack: dict) -> dict[tuple[str, str], tuple[int, str]]:
+    """(ad, scope) -> (rank, key text) for the cells the booking ranks: every fundable cell in greedy mode (the order
+    engine.plan_booking books them in), the fundable blocks by their projection in single-block mode, none with
+    fixed options (the option sets are ranked instead)."""
+    req: Request = pack["request"]
+    mode, dv = pack["baseline"]["mode"], pack["directives"]
+    fundable = [c for c in pack["cells"] if c["fundable"]]
+    if mode == "single_block":
+        scored = [(block_score(req, c, dv), c) for c in fundable if c.get("block_usd") is not None]
+        order = [c for s, c in sorted(((s, c) for s, c in scored if s is not None),
+                                      key=lambda t: (-t[0], _id_key(t[1]["scope_id"]), _id_key(t[1]["ad_id"])))]
+    elif mode == "greedy":
+        order = sorted(fundable, key=lambda c: (-efficiency(req, c), _id_key(c["scope_id"]), _id_key(c["ad_id"])))
+    else:
+        order = []
+    return {(c["ad_id"], c["scope_id"]): (i + 1, _rank_text(req, c, mode, dv)) for i, c in enumerate(order)}
+
+
 def render_cells(pack: dict) -> str:
     req: Request = pack["request"]
     lines = []
+    ranks = booking_ranks(pack)
     ranked = sorted(pack["cells"], key=lambda c: (c["scope"]["eligible"] != 1, _id_key(c["scope_id"]), -efficiency(req, c)))
     for c in ranked:
         p, s = c["primary"], c["secondary"]
@@ -247,6 +285,9 @@ def render_cells(pack: dict) -> str:
         else:
             sec = s["status"]
         verdict = "FUNDABLE" if c["fundable"] else "NOT FUNDABLE: " + "; ".join(c["blockers"])
+        rank = ranks.get((c["ad_id"], c["scope_id"]))
+        if rank:
+            verdict += f" (rank #{rank[0]}, {rank[1]})"
         block = ""
         if c.get("block_usd") is not None:
             projected = block_projection(c)
@@ -260,7 +301,7 @@ def render_cells(pack: dict) -> str:
 
 
 TERMS_HEADING = ("Terms parsed from the request (already applied to the metric table and the baseline booking; "
-                 "you need not repeat them as directives, and a directive for the same term is replaced by the parsed value)")
+                 "you need not repeat them as directives, and a directive that contradicts one is rejected)")
 
 
 def _incentive_phrase(pack: dict) -> str:
@@ -405,6 +446,92 @@ def render_ties(pack: dict) -> list[str]:
     return lines
 
 
+def cta_rate(segment: dict) -> float | None:
+    """CTA clicks per 100 playbacks at the segment's start, or None when nothing started."""
+    starts = segment["playbacks_at_start"]
+    return clean(segment["cta_clicks"] / starts * 100) if starts else None
+
+
+def render_segments(segments: list[dict]) -> str:
+    """A delivery's segments with their CTA clicks per 100 starts; the highest rate is marked when there are several."""
+    rates = [cta_rate(g) for g in segments]
+    usable = [r for r in rates if r is not None]
+    best = max(usable) if len(usable) > 1 else None
+    parts = []
+    for g, rate in zip(segments, rates):
+        text = (f"{g['segment_report_id']} {_fmt_seconds(g['segment_start_ms'])}-{_fmt_seconds(g['segment_end_ms'])} "
+                f"playbacks {g['playbacks_at_start']}->{g['playbacks_at_end']} cta_clicks {g['cta_clicks']} "
+                f"(CTA per 100 starts {'n/a' if rate is None else rate})")
+        if best is not None and rate == best:
+            text += " <- highest CTA rate"
+        parts.append(text)
+    return "; ".join(parts)
+
+
+def render_brief(text: str) -> str:
+    """The brief with its headings demoted two levels, so its own "# Budget" sections sit inside the pack's
+    "## Campaign brief" section instead of beside the pack's sections."""
+    return re.sub(r"^(#+)(?=\s)", r"##\1", text.strip(), flags=re.M)
+
+
+def budget_line(pack: dict) -> str:
+    req: Request = pack["request"]
+    return (f"The request's budget_usd ({money(req.budget_usd)}) governs this decision; a total budget or testing allowance in the "
+            f"brief is campaign context. A proposed test is paid from what the rollout leaves unallocated (the baseline leaves "
+            f"{money(pack['baseline']['unallocated_budget_usd'])}), and its cost is never deducted from unallocated_budget_usd.")
+
+
+def checklist(pack: dict) -> list[str]:
+    """What this request needs in the plan, read from the records and the question: the completed comparisons to
+    report, a requested or conditional test, priced test options, special booking modes, ties and creative checks.
+    The agent appends it to the user prompt; it is never in the system prompt, which stays the same for every case."""
+    req: Request = pack["request"]
+    items = []
+    if pack["comparisons"]:
+        ids = ", ".join(c["comparison_id"] for c in pack["comparisons"])
+        items.append(f"Report each completed comparison with status \"analyzed\" and a finding: {ids}.")
+    asks = requested_deliverables(req)
+    if asks["test"]:
+        items.append(f"The question asks for a proposed test (\"{asks['test']}\"). Add one proposed comparison (null comparison_id, "
+                     "one varied element, an explicit held_fixed list, a decision_rule on the primary metric and the secondary "
+                     "limit) and a creative_recommendation for the ad under test with a reference (timestamp range, image detail "
+                     "or copy line) and its source_id.")
+    for s in asks["conditional"]:
+        items.append(f"The question asks for a test only under a condition (\"{s}\"). Check the condition against the records, "
+                     "follow the branch that applies, and say which one did.")
+    if pack.get("test_terms"):
+        heading = TEST_TERMS_HEADING.split(' (')[0]
+        if asks["test"] or asks["conditional"]:
+            items.append(f"The request prices the test (see \"{heading}\"): give a proposed test estimated_cost_usd, and say in "
+                         "the rationale whether it fits the money left unallocated.")
+        else:
+            items.append(f"The request prices a test (see \"{heading}\"): add one proposed comparison with estimated_cost_usd "
+                         "and a creative_recommendation for the ad under test, even when it does not fit, and say in the "
+                         "rationale whether it fits the money left unallocated and the date.")
+    blocks = [f"{c['ad_id']} @ {c['scope_id']} {money(c['block_usd'])}" for c in pack["cells"] if c["fundable"] and c.get("block_usd") is not None]
+    if blocks:
+        items.append(f"Indivisible blocks: {', '.join(blocks)}. Book a block at exactly its price or not at all.")
+    if pack["baseline"]["mode"] == "fixed_options":
+        items.append("Fixed booking options: book exactly one feasible option set as offered, or nothing.")
+    for t in pack["baseline"].get("ties", []):
+        items.append(f"Tie broken only by ID order: {' vs '.join(t['cells'])}. Decide it from the question and the creatives.")
+    for tag in dict.fromkeys(f.split(":")[0] for f in pack["auto_terms"]["flags"] if f.startswith(FLAG_TAGS)):
+        items.append(f"{tag} (see the parsed terms): inspect what it names and settle it before booking.")
+    if req.objective == "net_value" and req.outcome_value_usd is None:
+        missing = sorted({c["ad_id"] for c in pack["cells"] if c["scope"]["eligible"] == 1 and c["outcome_status"] == "confirmed"
+                          and c["primary"]["status"] == "unavailable"}, key=_id_key)
+        if missing:
+            items.append(f"No outcome value is given and {', '.join(missing)} {'has' if len(missing) == 1 else 'have'} no unit value: "
+                         "pass directives.unit_values only with a figure the question or a limit in force states for that ad.")
+    if asks["test"] or asks["conditional"] or pack.get("test_terms"):
+        items.append(f"unallocated_budget_usd is the budget minus the rollout allocations (the baseline leaves "
+                     f"{money(pack['baseline']['unallocated_budget_usd'])}); a proposed test's cost is reported in its comparison "
+                     "and never deducted from it.")
+    items.append("submit_plan does not remember recompute_plan: send every directive you rely on in submit_plan's directives "
+                 "({} when the default rules and the parsed terms are all you need).")
+    return [f"- {item}" for item in items]
+
+
 BOOKING_RULES = {
     "greedy": "greedy: best fundable cell first, within caps and budget",
     "single_block": "one complete block: the block with the best rounded-down projection, at exactly its signed price",
@@ -416,7 +543,8 @@ def render_pack(pack: dict) -> str:
     req: Request = pack["request"]
     out: list[str] = []
     out.append("## Campaign brief (" + str(pack["brief"]["path"]) + ")")
-    out.append(pack["brief"]["text"].strip())
+    out.append(render_brief(pack["brief"]["text"]))
+    out.append(f"({budget_line(pack)})")
     out.append("\n## Scopes for this case")
     out.extend(_scope_line(s) for s in pack["scopes"])
 
@@ -465,11 +593,7 @@ def render_pack(pack: dict) -> str:
         for cid, arm in d["comparisons"]:
             out.append(f"  in completed comparison {cid} as {arm}")
         if d["segments"]:
-            segs = "; ".join(
-                f"{g['segment_report_id']} {_fmt_seconds(g['segment_start_ms'])}-{_fmt_seconds(g['segment_end_ms'])} "
-                f"playbacks {g['playbacks_at_start']}->{g['playbacks_at_end']} cta_clicks {g['cta_clicks']}"
-                for g in d["segments"])
-            out.append(f"  video segments (offsets from the start of the original video): {segs}")
+            out.append(f"  video segments (offsets from the start of the original video): {render_segments(d['segments'])}")
 
     terms = render_terms(pack)
     if terms:

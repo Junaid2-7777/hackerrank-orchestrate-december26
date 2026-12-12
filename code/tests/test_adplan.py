@@ -20,6 +20,7 @@ from adplan.backends import OpenAICompatBackend, default_model, resolve_provider
 from adplan.data import Store  # noqa: E402
 from adplan.engine import Directives, allocate, build_cells  # noqa: E402
 from adplan.evidence import build_pack, render_pack  # noqa: E402
+from adplan.terms import requested_deliverables  # noqa: E402
 from adplan.verify import OUTPUT_COLUMNS, assemble, resolve_source  # noqa: E402
 from sample_check import compare, engine_row  # noqa: E402
 
@@ -223,9 +224,26 @@ def tool_use(name, args, n):
     return SimpleNamespace(type="tool_use", name=name, input=args, id=f"toolu_{n}")
 
 
+def complete_plan(store, case_id):
+    """The offline plan, plus what the agent's soft check asks for when the question requests a test: one proposed
+    comparison and a creative recommendation for the ad under test, with a reference and its source. A scripted
+    client that submits this is accepted at once."""
+    req = store.requests[case_id]
+    plan = offline.submission(store, req)
+    if requested_deliverables(req)["test"]:
+        ad = plan["allocations"][0]["ad_variant_id"] if plan["allocations"] else store.ads_by_campaign[req.campaign_id][0]["ad_id"]
+        plan["comparisons"] = plan["comparisons"] + [{
+            "status": "proposed", "comparison_id": None, "arms": ["current opening", "new opening"], "varied": [f"opening of {ad}"],
+            "held_fixed": ["audience", "placement", "offer"],
+            "decision_rule": "Switch if the new opening lowers the cost per outcome and keeps the secondary metric within its limit."}]
+        plan["creative_recommendations"] = [{"ad_variant_id": ad, "element": "opening", "proposed_change": "Open on the product.",
+                                             "reference": "00:00–00:01", "source_id": ad}]
+    return plan
+
+
 def test_agent_loop_retries_after_a_rejected_plan(store):
     req = store.requests["case_01"]
-    good = offline.submission(store, req)
+    good = complete_plan(store, "case_01")
     bad = json.loads(json.dumps(good))
     bad["allocations"][0]["allocation_usd"] = 9999
     client = FakeClient([
@@ -292,7 +310,7 @@ def test_provider_defaults_to_adaption(monkeypatch):
 
 def test_agent_loop_on_an_openai_compatible_endpoint(store):
     req = store.requests["case_71"]              # video ads: the creative comes back as frames
-    good = offline.submission(store, req)
+    good = complete_plan(store, "case_71")
     client = FakeChatClient([
         ("Looking at the creative.", [("inspect_creative", json.dumps({"ad_id": "ad_200", "start_s": 0.4, "end_s": 4.4, "frames": 2}))]),
         (None, [("submit_plan", '{"allocations": [')]),          # truncated arguments

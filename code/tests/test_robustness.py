@@ -27,7 +27,7 @@ from adplan.data import Store  # noqa: E402
 from adplan.engine import Directives  # noqa: E402
 from adplan.evidence import build_pack  # noqa: E402
 from adplan.verify import OUTPUT_COLUMNS, assemble  # noqa: E402
-from test_adplan import FakeChatClient, FakeClient, tool_use  # noqa: E402
+from test_adplan import FakeChatClient, FakeClient, complete_plan, tool_use  # noqa: E402
 
 
 def _load(name: str, path: Path):
@@ -52,7 +52,7 @@ def store() -> Store:
 
 
 def good_plan(store, case_id="case_01") -> dict:
-    return offline.submission(store, store.requests[case_id])
+    return complete_plan(store, case_id)
 
 
 def api_error(cls, status: int, message: str, headers: dict | None = None):
@@ -213,11 +213,11 @@ def test_an_exception_inside_a_tool_becomes_a_tool_error(store, monkeypatch):
     calls = {"n": 0}
     real = agent_mod.assemble
 
-    def flaky(store_, req_, submission):
+    def flaky(store_, req_, submission, **options):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("boom")
-        return real(store_, req_, submission)
+        return real(store_, req_, submission, **options)
 
     monkeypatch.setattr(agent_mod, "assemble", flaky)
     trace = Planner(store, ANTHROPIC, client=FakeClient([[tool_use("submit_plan", good, 1)], [tool_use("submit_plan", good, 2)]])).run_case(req)

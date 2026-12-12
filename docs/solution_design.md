@@ -51,6 +51,27 @@ The agent loop keeps one message format (content blocks: text, tool call, tool r
 | Use or ignore a snapshot | | `report_overrides` |
 | Test slot prices, result-date maths | many | `estimated_cost_usd`, `fits_deadline` on the proposed comparison |
 
+## Directive guardrails
+
+Directives can only narrow what the records allow (`verify.validate_directives`, run by `recompute_plan` and `submit_plan`):
+
+- `cap_overrides` is not offered to the model, and `_cell_cap` applies an override only when it is lower than the record cap.
+- Unit values must equal the term `terms.py` parsed for that ad. If no term was parsed, the value must be a $ figure in that ad's current limit reason, or in the question clause that names the ad.
+- `subtract_incentive: false` is rejected when the terms say to subtract the incentive, or state the value before it.
+- A report override must name an outcome report of a case or comparison delivery. The report must carry the success event, be reported by the cutoff and not be an operational export. An older snapshot is allowed only when the question names it.
+- Unknown keys, ads, scopes, deliveries and reports are problems.
+
+## Submit loop
+
+- **Checklist.** The user prompt ends with a checklist built from the records and the question (`evidence.checklist`): the completed comparisons, a requested or conditional test, test pricing, blocks, ties and creative checks. The system prompt is the same for every case.
+- **Carry-over.** `submit_plan` without a directives key first tries the directives of the last successful `recompute_plan`, then none. An explicit `{}` means none.
+- **Problem classes.**
+  - Blocking problems reject the plan and count as an attempt.
+  - Citations the case cannot resolve reject the plan once, then are dropped (`dropped_refs`).
+  - Record IDs in the text that the case cannot cite reject the plan until the last attempt, when their sentences are removed (`dropped_text`).
+- **Soft nudge.** A plan with no problems gets one "Almost accepted" nudge per case when it seems to miss something (`verify.soft_checks`). That covers a requested test (asked for in the question, or priced by it without a condition), the creative recommendation for a proposed test, a reference without a source, or a wrong unallocated amount in the rationale. The nudge is not an attempt, and a nudged plan stands if the model stops.
+- **Fallback.** With no accepted plan, the row is the baseline under the last valid directives with the templated rationale. It keeps the comparisons and creative recommendations of the last submission that are valid on their own (`verify.salvage`).
+
 ## Checks
 
 - `python -m pytest code`: samples, cutoff leaks in prompts, verifier rejections, output contract, agent loop with a scripted client.
