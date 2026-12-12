@@ -7,7 +7,7 @@ How the solution in `code/` is built and which rules it encodes. Rules marked "v
 | Part | Owner | Why |
 | --- | --- | --- |
 | Retrieval, cutoff filter, metric arithmetic, caps, budget | Code | Must be exact and repeatable |
-| Reading the question's special terms | Model, expressed as `Directives` that code applies | Terms vary per case and live in prose |
+| Reading the question's special terms | Model, expressed as `Directives` that code applies; terms in a fixed template are parsed by code (`terms.py`) into the same `Directives` | Terms vary per case and live in prose; templated ones are exact |
 | Looking at images and video frames | Model, through `inspect_creative` | Needs vision |
 | Comparison findings, test design, creative edits, rationale | Model | Judgment and wording |
 | Hard-constraint check of the final plan | Code (`verify.py`) | The model cannot overspend or fund unproven ads |
@@ -38,8 +38,9 @@ The agent loop keeps one message format (content blocks: text, tool call, tool r
 | Term | Example | Directive or handling |
 | --- | --- | --- |
 | Minimum confirmed outcomes | case_43 | `min_confirmed_outcomes` |
-| Cap shared by two ads | case_82 | `shared_caps` |
-| Per-ad signed contribution | case_36 | `unit_values`, `subtract_incentive: false` |
+| Cap shared by two ads | case_82 | `shared_caps`, parsed by `terms.py` (latest dated cap effective by the cutoff) |
+| Per-ad signed contribution | case_36 | `unit_values`, `subtract_incentive: false`, parsed by `terms.py` |
+| Contribution in the limit in force | case_59 | `unit_values`, incentive still subtracted, parsed by `terms.py` |
 | Creative fails a slot requirement | case_71 | `exclude`, after inspecting the played window |
 | Indivisible block, at most one | case_54 | Model computes with `calculate` and submits directly |
 | Use or ignore a snapshot | | `report_overrides` |

@@ -29,6 +29,34 @@ SNAPSHOT = Path(__file__).resolve().parent / "data" / "baseline_snapshot.json"
 # when the scope is not in question. An empty list means the case must book nothing.
 # Keep one block per package, with a comment naming it.
 EXPECTED_CHANGES: dict[str, list[tuple]] = {
+    # P1: rules stated in the question or a limit's text become auto-directives (adplan/terms.py).
+    # Shared cap in force at the cutoff (9): the less efficient ad is trimmed to the cap.
+    "case_82": [("ad_135", "scope_1381", 72), ("ad_136", "scope_1382", 38)],
+    "case_207": [("ad_131", "scope_1394", 70), ("ad_132", "scope_1395", 35)],
+    "case_221": [("ad_139", "scope_1396", 75), ("ad_140", "scope_1397", 40)],
+    "case_332": [("ad_46", "scope_1411", 70), ("ad_47", "scope_1412", 35)],
+    "case_333": [("ad_72", "scope_1413", 85), ("ad_71", "scope_1414", 50)],
+    "case_375": [("ad_113", "scope_1415", 82), ("ad_114", "scope_1416", 48)],
+    "case_392": [("ad_24", "scope_1421", 80), ("ad_25", "scope_1422", 45)],
+    "case_416": [("ad_107", "scope_1429", 80), ("ad_108", "scope_1430", 45)],
+    "case_523": [("ad_85", "scope_1439", 70), ("ad_86", "scope_1440", 35)],
+    # Per-ad contribution terms published in the question, already net of credits (6).
+    "case_36": [("ad_09", "scope_1379", 125)],
+    "case_44": [("ad_50", "scope_1380", 125)],
+    "case_158": [("ad_123", "scope_1387", 155)],
+    "case_296": [("ad_124", "scope_1402", 155)],
+    "case_532": [("ad_11", "scope_1441", 125)],
+    "case_569": [("ad_51", "scope_1444", 125)],
+    # Contribution per qualifying order in the limit in force, before the incentive (9). case_470 stays empty.
+    "case_59": [("ad_101", "scope_340", 135)],
+    "case_145": [("ad_92", "scope_389", 125)],
+    "case_245": [("ad_33", "scope_449", 150)],
+    "case_282": [("ad_34", "scope_471", 150)],
+    "case_291": [("ad_128", "scope_475", 160)],
+    "case_343": [("ad_82", "scope_500", 160)],
+    "case_346": [("ad_93", "scope_504", 125)],
+    "case_518": [("ad_127", "scope_594", 160)],
+    "case_626": [("ad_81", "scope_649", 160)],
 }
 
 

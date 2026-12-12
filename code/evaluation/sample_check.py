@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from adplan.data import Store  # noqa: E402
-from adplan.engine import allocate, build_cells, metric_row  # noqa: E402
+from adplan.evidence import build_pack, decision_metrics  # noqa: E402
 from adplan.metrics import clean  # noqa: E402
 
 
@@ -49,15 +49,16 @@ def compare(expected: dict, got: dict) -> list[str]:
 
 
 def engine_row(store: Store, case_id: str) -> dict:
+    """The deterministic plan for a case: build_pack's baseline, so the terms parsed from the request apply."""
     req = store.requests[case_id]
-    cells = build_cells(store, req)
-    allocations = allocate(req, cells)
+    pack = build_pack(store, req)
+    allocations = pack["baseline"]["allocations"]
     spent = sum(a["allocation_usd"] for a in allocations)
     return {
         "case_id": case_id,
         "allocations_json": json.dumps(allocations),
         "unallocated_budget_usd": str(clean(req.budget_usd - spent)),
-        "decision_metrics_json": json.dumps([metric_row(c) for c in cells if c["scope"]["eligible"] == 1]),
+        "decision_metrics_json": json.dumps(decision_metrics(pack)),
     }
 
 

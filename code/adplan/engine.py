@@ -6,7 +6,8 @@ that applies to it, and books the best qualifying cells greedily.
 
 Request-specific terms that only appear in the question text (per-ad unit
 values, a shared cap, a minimum outcome count, a creative that fails a slot
-requirement) enter through `Directives`.
+requirement) enter through `Directives`: from the model, or parsed from the
+request by `terms.py` and merged in by `evidence.build_pack`.
 """
 from __future__ import annotations
 

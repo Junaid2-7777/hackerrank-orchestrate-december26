@@ -1,8 +1,8 @@
 """Deterministic planner: no model calls.
 
-Books the engine's baseline and writes templated text. It ignores terms that
-only appear in the question, so it is a fallback and a regression baseline,
-not the submitted agent.
+Books the engine's baseline and writes templated text. Of the terms that only
+appear in the request's text it applies just the ones `terms.py` parses, so it
+is a fallback and a regression baseline, not the submitted agent.
 """
 from __future__ import annotations
 

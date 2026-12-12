@@ -43,7 +43,7 @@ Settings (environment or `.env`): `ADPLAN_PROVIDER` (default `adaption`), `ADPLA
 The work is split by what each side is good at. Code owns facts and arithmetic. The model owns reading and judgment.
 
 1. **Retrieve** (`adplan/data.py`, `adplan/evidence.py`). For each request the harness loads the campaign brief, the case's scopes, every delivery with its outcome, secondary, funnel and video-segment reports, ad limits, completed comparisons, the campaign's creatives and its peer ads. Any row with `reported_on` after `as_of` is dropped here, so it never reaches the model.
-2. **Compute** (`adplan/metrics.py`, `adplan/engine.py`). Per ad and scope: the latest signed outcome snapshot at the cutoff (dashboard and operational exports never replace it), the primary metric, the secondary rate against the limit, the limit in force (latest `effective_on` at the cutoff), and the resulting cap. A greedy pass books the best fundable cell first, up to its cap.
+2. **Compute** (`adplan/metrics.py`, `adplan/engine.py`). Per ad and scope: the latest signed outcome snapshot at the cutoff (dashboard and operational exports never replace it), the primary metric, the secondary rate against the limit, the limit in force (latest `effective_on` at the cutoff), and the resulting cap. A greedy pass books the best fundable cell first, up to its cap. Terms the request states in a fixed wording (the shared cap in force at the cutoff, per-ad contribution terms in the question or in a limit in force) are parsed by `adplan/terms.py` and applied here as well, so the baseline and the verifier enforce them whether or not the model repeats them.
 3. **Decide** (`adplan/agent.py`, `adplan/prompts.py`, `adplan/backends.py`). One model loop per request reads the question and the evidence pack. The loop is provider-neutral: `backends.py` translates it to Chat Completions (Adaption, OpenAI) or the Anthropic Messages API. Its tools:
    - `inspect_creative`: copy, images, or video frames with timestamps from the original video, for a chosen playback window.
    - `recompute_plan`: re-runs step 2 with terms taken from the question (per-ad unit values, a minimum outcome count, a shared cap, an excluded creative, a snapshot override).
@@ -84,4 +84,4 @@ Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every
 ## Known limits
 
 - Audio is not analysed. Video is read as frames.
-- The offline mode ignores terms that appear only in the question text. It is a fallback and a regression baseline.
+- The offline mode applies only the terms `adplan/terms.py` parses; any other term that appears only in the question text is left to the model. It is a fallback and a regression baseline.

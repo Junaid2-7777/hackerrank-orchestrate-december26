@@ -1,8 +1,9 @@
 """Per-case evidence pack: everything the planner may cite, cut off at as_of.
 
-`build_pack` is the retrieval step. `render_pack` turns it into the compact
-text the model reads. `standard_refs` produces the citations that follow
-mechanically from the records used in the metric table.
+`build_pack` is the retrieval step; it also applies the terms `terms.py`
+parses from the request. `render_pack` turns it into the compact text the
+model reads. `standard_refs` produces the citations that follow mechanically
+from the records used in the metric table.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import datetime as dt
 from .data import Request, Store, _id_key
 from .engine import Directives, allocate, build_cells, efficiency, metric_row
 from .metrics import clean, funnel_states, meets, primary_value, visible
+from .terms import auto_directives, merge
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -97,7 +99,13 @@ def build_comparisons(store: Store, req: Request, dv: Directives) -> list[dict]:
 
 
 def build_pack(store: Store, req: Request, directives: Directives | None = None) -> dict:
-    dv = directives or Directives()
+    """The case's evidence under the model's `directives` merged with the terms parsed from the request.
+
+    pack["directives"] is the merged set every check applies. pack["auto_terms"] records what was parsed, what
+    could not be applied, and which of the model's values a parsed term replaced.
+    """
+    auto = auto_directives(store, req)
+    dv, replaced = merge(auto, directives or Directives())
     cells = build_cells(store, req, dv)
     allocations = allocate(req, cells, dv)
     scopes = store.case_scopes(req.case_id)
@@ -136,6 +144,7 @@ def build_pack(store: Store, req: Request, directives: Directives | None = None)
     return {
         "request": req,
         "directives": dv,
+        "auto_terms": {**auto.to_dict(), "replaced": replaced},
         "brief": brief,
         "scopes": scopes,
         "cells": cells,
@@ -176,6 +185,45 @@ def render_cells(pack: dict) -> str:
             f"meets={s['meets_limit']}, cell cap {cap} from {c['cap_sources'] or 'nothing'} -> {verdict}"
         )
     return "\n".join(lines)
+
+
+TERMS_HEADING = ("Terms parsed from the request (already applied to the metric table and the baseline booking; "
+                 "you need not repeat them as directives, and a directive for the same term is replaced by the parsed value)")
+
+
+def _incentive_phrase(pack: dict) -> str:
+    req: Request = pack["request"]
+    if not pack["directives"].subtract_incentive:
+        return "the incentive is not subtracted"
+    if req.incentive_cost_usd:
+        return f"the {money(req.incentive_cost_usd)} per-outcome incentive is subtracted"
+    return "the request gives no incentive to subtract"
+
+
+def render_terms(pack: dict) -> list[str]:
+    """One line per term parsed from the request, per term that could not be applied, and per model value a term
+    replaced. Empty when the request states none of the parsed templates."""
+    auto = pack["auto_terms"]
+    lines = []
+    for t in auto["terms"]:
+        if t["kind"] == "shared_cap":
+            older = [f"the {money(x['cap_usd'])} cap effective {month_day(x['effective_on'])} is superseded" for x in t["superseded"]]
+            older += [f"the {money(x['cap_usd'])} cap effective {month_day(x['effective_on'])} is not in force yet" for x in t["not_yet_in_force"]]
+            lines.append(f"- Shared cap in force for {'+'.join(t['ad_ids'])}: {money(t['cap_usd'])} "
+                         f"(effective {month_day(t['effective_on'])}{''.join('; ' + o for o in older)}). Source: {t['source_id']} question.")
+        elif t["kind"] == "unit_values":
+            values = ", ".join(f"{ad} {money(v)}" for ad, v in t["unit_values"].items())
+            phrase = _incentive_phrase(pack)
+            note = f"They already reflect returns and credits, so {phrase}" if t["already_net"] else phrase[0].upper() + phrase[1:]
+            lines.append(f"- Contribution per qualifying unit, signed terms effective {month_day(t['effective_on'])}: {values}. "
+                         f"{note}. Source: {t['source_id']} question.")
+        elif t["kind"] == "limit_contribution":
+            before = ", stated before the per-order incentive" if t["before_incentive"] else ""
+            lines.append(f"- Contribution for {t['ad_id']} @ {t['scope_id']}: {money(t['unit_value'])} per qualifying outcome "
+                         f"({t['source_id']}, in force{before}); {_incentive_phrase(pack)}.")
+    lines += [f"- CHECK: {f}" for f in auto["flags"]]
+    lines += [f"- Your directive was replaced: {r}." for r in auto["replaced"]]
+    return lines
 
 
 def render_pack(pack: dict) -> str:
@@ -237,6 +285,11 @@ def render_pack(pack: dict) -> str:
                 for g in d["segments"])
             out.append(f"  video segments (offsets from the start of the original video): {segs}")
 
+    terms = render_terms(pack)
+    if terms:
+        out.append(f"\n## {TERMS_HEADING}")
+        out.extend(terms)
+
     out.append("\n## Metric table computed from the SELECTED snapshots (one line per ad and scope)")
     out.append(render_cells(pack))
 
@@ -278,7 +331,8 @@ def render_pack(pack: dict) -> str:
                 out.append(f"    secondary {r['report_id']} {r['metric']} = {r['numerator']}/{r['denominator']} over {r['window_days']} days")
 
     base = pack["baseline"]
-    out.append("\n## Baseline booking from the default rules (greedy: best fundable cell first, within caps and budget)")
+    rules = "the default rules and the parsed terms" if pack["auto_terms"]["terms"] else "the default rules"
+    out.append(f"\n## Baseline booking from {rules} (greedy: best fundable cell first, within caps and budget)")
     out.append(f"allocations: {base['allocations']}; unallocated {money(base['unallocated_budget_usd'])}")
     return "\n".join(out)
 

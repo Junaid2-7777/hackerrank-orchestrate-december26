@@ -341,5 +341,7 @@ def assemble(store: Store, req: Request, submission: dict) -> dict:
         "evidence_refs_json": dumps(refs),
         "rationale": rationale,
     }
+    # "directives" stays the model's own, so a trace replays exactly what the model sent; the terms parsed from the
+    # request are applied by build_pack on every replay and reported apart under "auto_terms".
     return {"row": row, "problems": problems, "pack": pack, "allocations": allocations,
-            "unallocated": unallocated, "directives": dv.to_dict()}
+            "unallocated": unallocated, "directives": dv.to_dict(), "auto_terms": pack["auto_terms"]}

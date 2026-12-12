@@ -23,7 +23,7 @@ from . import creative, offline
 from .backends import default_model, error_classes, make_backend, resolve_provider
 from .data import REPO_ROOT, Request, Store
 from .engine import Directives
-from .evidence import build_pack, render_cells, render_pack
+from .evidence import TERMS_HEADING, build_pack, render_cells, render_pack, render_terms
 from .prompts import SYSTEM_PROMPT, user_prompt
 from .verify import _as_id, assemble
 
@@ -227,7 +227,8 @@ def offline_case(store: Store, req: Request, note: str = "offline mode") -> dict
     pack = build_pack(store, req)
     result = assemble(store, req, offline.submission(store, req))
     return {"case_id": req.case_id, "mode": "offline", "note": note, "provider": None, "model": None, "steps": retrieval_steps(req, pack),
-            "usage": {}, "directives": result["directives"], "problems": result["problems"], "row": result["row"]}
+            "usage": {}, "directives": result["directives"], "auto_terms": result["auto_terms"], "problems": result["problems"],
+            "row": result["row"]}
 
 
 class Planner:
@@ -278,8 +279,10 @@ class Planner:
             except DIRECTIVE_ERRORS as exc:
                 return f"Bad directives: {exc}", True, {"error": str(exc)}
             pack = build_pack(self.store, req, dv)
-            text = (f"Metric table with these directives:\n{render_cells(pack)}\n\nGreedy booking: {pack['baseline']['allocations']}; "
-                    f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
+            terms = render_terms(pack)
+            text = "\n".join([f"{TERMS_HEADING}:"] + terms + [""]) + "\n" if terms else ""
+            text += (f"Metric table with these directives:\n{render_cells(pack)}\n\nGreedy booking: {pack['baseline']['allocations']}; "
+                     f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
             return text, False, {"directives": dv.to_dict(), "allocations": pack["baseline"]["allocations"]}
         if name == "calculate":
             try:
@@ -384,5 +387,6 @@ class Planner:
             trace["rejected_problems"] = state["last"]["problems"] if state["last"] else []
             trace["problems"] = result["problems"]
         trace["directives"] = result["directives"]
+        trace["auto_terms"] = result["auto_terms"]
         trace["row"] = result["row"]
         return trace
