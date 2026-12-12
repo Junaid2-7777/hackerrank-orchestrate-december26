@@ -153,6 +153,33 @@ def test_a_requirement_in_the_question_grounds_an_exclusion(store):
     assert problems(store, shelf, exclude(("ad_13", None, why))) == []
 
 
+def test_a_creative_word_that_reads_like_limit_wording_does_not_refuse_a_grounded_exclusion(store):
+    # case_157 leaves ad_97 and ad_98 to a CREATIVE CHECK. "Exclusive" is the PUMA creative's own word
+    # ("app-exclusive drops"), not a reading of the secondary limit.
+    why = "ad_97 shows the app-exclusive drops visual, not the first app order browsing wording and visual"
+    assert problems(store, "case_157", exclude(("ad_97", "scope_1141", why))) == []
+    # A quoted requirement of a limit in force is about the creative even when a limit-like word appears in it.
+    quoted = "The cover showing multiple colorways is not the accepted render, and this cover crops the case at the margin"
+    assert problems(store, "case_188", exclude(("ad_34", "scope_1156", quoted))) == []
+    # Limit wording still refuses a cell the parsed terms leave open when the reason names no creative element.
+    (found,) = problems(store, "case_157", exclude(("ad_97", "scope_1141", "too close to the uninstall ceiling")))
+    assert "for its secondary result" in found
+
+
+def test_a_minimum_or_shared_cap_the_request_does_not_state_cannot_drop_a_cell(store):
+    # Without this, case_25's at-limit cell could leave the booking through another directive instead.
+    (found,) = problems(store, "case_25", {"min_confirmed_outcomes": 60})
+    assert "min_confirmed_outcomes 60 is not a count the question states" in found
+    assert "the booking is ad_113 @ scope_94 $65" in found
+    (found,) = problems(store, "case_25", {"shared_caps": [{"ad_ids": ["ad_113"], "cap_usd": 0, "reason": "reviewer"}]})
+    assert "shared_caps gives ad_113 a cap of $0, which is not a figure the question or a limit in force states" in found
+    # Stated, parsed or moving no money: accepted.
+    assert problems(store, "case_43", {"min_confirmed_outcomes": 9}) == []
+    assert problems(store, "case_25", {"min_confirmed_outcomes": 2}) == []
+    shared = {"shared_caps": [{"ad_ids": ["ad_135", "ad_136"], "cap_usd": 110, "reason": "shared cap in the question"}]}
+    assert problems(store, "case_82", shared) == []
+
+
 def test_an_exclusion_that_changes_nothing_is_accepted(store):
     why = "Not a pickup ad - focuses on payment and rewards"
     assert problems(store, "case_04", exclude(("ad_14", None, why))) == []
