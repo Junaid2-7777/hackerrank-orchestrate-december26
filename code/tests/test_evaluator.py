@@ -283,6 +283,58 @@ def test_a_calculated_figure_under_the_wrong_label_is_reviewed(store):
         row["rationale"] = "Fund ad_09 with $125: its gross value per historical dollar is 4.59 against 4.18 for ad_11."
 
     assert "calculate call" not in reasons(evaluate(store, "case_36", edit=gross, steps=calls))
+    # 280, 22 and 1340.64 are all record figures: a grounded call that re-derives the metric is still reviewed.
+    assert all(c.grounded for c in evaluator._calculations(calls, evaluator._operand_values(
+        store.requests["case_36"], {280.0, 224.0, 22.0, 25.0, 1340.64})))
+
+
+def calc(expression: str, value: float) -> dict:
+    return {"type": "tool", "tool": "calculate", "input": {"expression": expression}, "is_error": False, "result": {"result": value}}
+
+
+def add_to_rationale(text: str):
+    def edit(row: dict) -> None:
+        row["rationale"] += " " + text
+    return edit
+
+
+def test_calculate_operands_are_read_as_written():
+    assert evaluator._operands("($1,340.64 - 42) / 16") == [(1340.64, 2, "1340.64"), (42.0, 0, "42"), (16.0, 0, "16")]
+    assert evaluator._operands("620 -") is None
+
+
+def test_a_figure_calculated_from_grounded_operands_is_grounded(store):
+    """case_27 asks for the dollar impact of one reversed order at the stated unit value: the engine's net values less
+    the request's $42 outcome value are grounded, though no record states $578 or $494."""
+    reversal = add_to_rationale("Reversing one credited order reduces net value by $42 in each cohort: $578 and $494 respectively.")
+    result = evaluate(store, "case_27", edit=reversal, steps=[calc("620 - 42", 578), calc("536 - 42", 494)])
+    assert result["verdict"] == PASS, result["reasons"]
+    assert result["notes"] == []
+    # Without the calls the figures trace to nothing: no REVIEW (no expression to name), but a note lists them.
+    bare = evaluate(store, "case_27", edit=reversal)
+    assert bare["reasoning"] == PASS and "numbers not traceable to the records: 578, 494" in bare["notes"]
+
+
+def test_a_chain_of_grounded_calculations_is_grounded(store):
+    ratio = add_to_rationale("After one reversal New York returns 11.12 dollars of contribution for each dollar spent.")
+    chained = evaluate(store, "case_27", edit=ratio, steps=[calc("620 - 42", 578), calc("578 / 52", 578 / 52)])
+    assert chained["verdict"] == PASS and chained["notes"] == [], chained["reasons"] + chained["notes"]
+    # The same chain started from a figure no record holds is not grounded, and the note names the operand.
+    loose = add_to_rationale("After one reversal New York returns 10.82 dollars of contribution for each dollar spent.")
+    broken = evaluate(store, "case_27", edit=loose, steps=[calc("620 - 57.25", 562.75), calc("562.75 / 52", 562.75 / 52)])
+    assert "10.82 (562.75 / 52: operand 562.75 traces to no record)" in "\n".join(broken["notes"])
+
+
+def test_a_calculated_figure_with_an_untraced_operand_is_still_reviewed(store):
+    claim = add_to_rationale("Reversing one credited order reduces New York's net value to $562.75.")
+    result = evaluate(store, "case_27", edit=claim, steps=[calc("620 - 57.25", 562.75)])
+    assert result["verdict"] == REVIEW and result["reasoning"] == REVIEW
+    assert ("states 562.75 next to 'net value': it is 620 - 57.25 from a calculate call (operand 57.25 traces to no record), "
+            "not a record value") in reasons(result)
+    # A grounded call that does not start from the engine's net value is a second reading of the metric: reviewed.
+    recount = add_to_rationale("New York's net value is $630 at the stated unit value.")
+    result = evaluate(store, "case_27", edit=recount, steps=[calc("15 * 42", 630)])
+    assert "states 630 next to 'net value': it is 15 * 42 from a calculate call, not a record value" in reasons(result)
 
 
 def test_creative_recommendations_are_checked_against_the_records(store):

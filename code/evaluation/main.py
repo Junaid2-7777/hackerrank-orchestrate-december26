@@ -19,6 +19,7 @@ Heuristic checks (wording, numbers, requested deliverables) only ever give REVIE
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import dataclasses
 import json
@@ -803,23 +804,124 @@ def _engine_values(req: Request, pack: dict, metric: str) -> list[float]:
     return sorted({round(v, 2) for v in out})
 
 
+class Calculation:
+    """One successful calculate call of the trace: its result, its expression, the values it builds on (its operands
+    and, through the results of earlier calls it reuses, theirs) and the operands, as written, that trace to nothing
+    grounded. (A plain class: the tests load this file without registering it as a module, which dataclasses need.)"""
+
+    def __init__(self, value: float, expression: str, basis: list[tuple[float, int]], loose: list[str]):
+        self.value, self.expression, self.basis, self.loose = value, expression, basis, loose
+
+    @property
+    def grounded(self) -> bool:
+        return not self.loose
+
+
+# A unit ("one order") and the percent scale: an expression may use them without a record stating them.
+UNIT_OPERANDS = (1.0, 100.0)
+
+
+def _operands(expression: str) -> list[tuple[float, int, str]] | None:
+    """The numbers an arithmetic expression is built from, as (value, decimals, as written) in the order written. The
+    expression is read the way the calculate tool reads it ("$" and thousands separators dropped); None when it does
+    not parse."""
+    text = expression.replace("$", "").replace(",", "")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            value = float(node.value)
+            if not math.isfinite(value):
+                return None
+            raw = ast.get_source_segment(text, node) or repr(node.value)
+            decimals = len(raw.split(".")[1]) if "." in raw and "e" not in raw.lower() else 0
+            out.append(((node.lineno, node.col_offset), value, decimals, raw))
+    return [(value, decimals, raw) for _, value, decimals, raw in sorted(out)]
+
+
+def _operand_values(req: Request, allowed: set[float]) -> set[float]:
+    """Values a calculate expression may use as operands: the record values a plan may state (the request's own
+    figures and the question's included), the number words of the question ("one credited order"), the question's
+    percentages and the secondary limit as fractions, and the unit operands."""
+    values = set(allowed) | set(UNIT_OPERANDS)
+    values |= {float(NUMBER_WORDS[w]) for w in re.findall(r"[a-z]+", req.question.lower()) if w in NUMBER_WORDS}
+    percents = [float(p) for p in re.findall(r"(\d+(?:\.\d+)?)\s*%", req.question)]
+    if req.secondary_limit_pct is not None:
+        percents.append(float(req.secondary_limit_pct))
+    return values | {p / 100 for p in percents}
+
+
+def _calculations(steps: list[dict], operand_values: set[float]) -> list[Calculation]:
+    """The trace's successful calculate calls in order. An operand is grounded when it is one of `operand_values` or
+    the result of an earlier grounded call; a call is grounded when every operand is."""
+    out: list[Calculation] = []
+    for s in steps:
+        if not (isinstance(s, dict) and s.get("type") == "tool" and s.get("tool") == "calculate" and not s.get("is_error")):
+            continue
+        result, args = s.get("result"), s.get("input")
+        value = _num(result.get("result")) if isinstance(result, dict) else None
+        if value is None:
+            continue
+        expression = str((args if isinstance(args, dict) else {}).get("expression", ""))
+        operands = _operands(expression)
+        if not operands:
+            out.append(Calculation(value, expression, [], [expression or "an empty expression"]))
+            continue
+        basis: list[tuple[float, int]] = []
+        loose: list[str] = []
+        for x, d, raw in operands:
+            if any(_rounds_to(x, d, v) for v in operand_values):
+                basis.append((x, d))
+                continue
+            earlier = next((c for c in out if c.grounded and _rounds_to(x, d, c.value)), None)
+            if earlier is None:
+                loose.append(raw)
+            else:
+                basis += [(x, d)] + earlier.basis
+        out.append(Calculation(value, expression, basis, loose))
+    return out
+
+
+def _pins(x: float, decimals: int, target: float) -> bool:
+    """`x`, written with `decimals` decimals, states `target` (2-decimal) itself: a whole number pins only a whole
+    target, so 4 does not stand for 3.59."""
+    if decimals == 0 and abs(target - round(target)) > 0.005:
+        return False
+    return abs(x - target) <= 0.5 * 10 ** -decimals + 0.005
+
+
+def _builds_on(calc: Calculation, engine: list[float]) -> bool:
+    """The calculation starts from one of the engine's own values of a metric (620 - 42 from a net value of 620)."""
+    return any(_pins(x, d, v) for x, d in calc.basis for v in engine)
+
+
+def _loose_operands(calc: Calculation) -> str:
+    many = len(calc.loose) > 1
+    return f"operand{'s' if many else ''} {', '.join(calc.loose[:4])} trace{'' if many else 's'} to no record"
+
+
 def check_numbers(req: Request, pack: dict, texts: list[tuple[str, str]], allowed: set[float], steps: list[dict],
                   rs: Stage, notes: list[str]) -> None:
-    """REVIEW-level traceability. A number that is no record value but is the result of one of the trace's calculate
-    calls, written next to a metric whose engine values differ, is a REVIEW naming the expression (a gross figure
-    labelled as net value per dollar, say). Other numbers that trace to no record are listed in a note."""
-    calcs = []
-    for s in steps:
-        if isinstance(s, dict) and s.get("type") == "tool" and s.get("tool") == "calculate" and not s.get("is_error"):
-            value = _num((s.get("result") or {}).get("result"))
-            if value is not None:
-                calcs.append((value, str((s.get("input") or {}).get("expression", ""))))
+    """REVIEW-level traceability. A number is grounded when it is a record value, or the result of one of the trace's
+    calculate calls whose operands are all grounded: record and engine values, the request's own figures, the figures
+    the question states, and the results of earlier grounded calls.
+
+    A calculated number written next to a metric whose engine values differ is a REVIEW naming the expression (a gross
+    figure labelled as net value per dollar, say), unless the call is grounded and builds on the engine's own value of
+    that metric: "$578" next to 'net value' from 620 - 42 is the net value after one $42 order is reversed, not a
+    second reading of the record. A call with an operand that traces to nothing grounded is named with that operand.
+    Other numbers that trace to nothing grounded are listed in a note."""
+    calcs = _calculations(steps, _operand_values(req, allowed))
     untraced = []
     for where, text in texts:
         for n, d, start, end in _stated_numbers(text):
             if any(_rounds_to(n, d, v) for v in allowed):
                 continue
-            calc = next((expr for value, expr in calcs if _rounds_to(n, d, value)), None)
+            matches = [c for c in calcs if _rounds_to(n, d, c.value)]
+            grounded = [c for c in matches if c.grounded]
             # The label must sit in the same sentence, shortly before the number, in a plain statement (a
             # what-if such as "would fall to $578 if one order were reversed" is not a claim about a record).
             sentence_start = max(text.rfind(". ", 0, start), text.rfind("; ", 0, start)) + 1
@@ -828,14 +930,19 @@ def check_numbers(req: Request, pack: dict, texts: list[tuple[str, str]], allowe
             if metric is not None and (HYPOTHETICAL.search(text[sentence_start:sentence_end])
                                        or GROSS.search(text[sentence_start:sentence_end])):
                 metric = None
-            if calc is not None and metric is not None:
+            if matches and metric is not None:
                 engine = _engine_values(req, pack, metric)
-                if engine and not any(_rounds_to(n, d, v) for v in engine):
-                    rs.warn(f"{where} states {text[start:end]} next to '{metric}': it is {calc} from a calculate call, not a record "
-                            f"value; the engine's {metric} values are {', '.join(str(clean(v)) for v in engine[:6])}")
+                if engine and not any(_rounds_to(n, d, v) for v in engine) and not any(_builds_on(c, engine) for c in grounded):
+                    calc = (grounded or matches)[0]
+                    loose = f" ({_loose_operands(calc)})" if calc.loose else ""
+                    rs.warn(f"{where} states {text[start:end]} next to '{metric}': it is {calc.expression} from a calculate call"
+                            f"{loose}, not a record value; the engine's {metric} values are "
+                            f"{', '.join(str(clean(v)) for v in engine[:6])}")
                     continue
+            if grounded:
+                continue
             if n >= 13 or d:
-                untraced.append(text[start:end])
+                untraced.append(text[start:end] + (f" ({matches[0].expression}: {_loose_operands(matches[0])})" if matches else ""))
     if untraced:
         notes.append("numbers not traceable to the records: " + ", ".join(dict.fromkeys(untraced[:8])))
 
