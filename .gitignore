@@ -19,3 +19,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 /.cache/
+/output*.csv
+/code/traces-dev/
