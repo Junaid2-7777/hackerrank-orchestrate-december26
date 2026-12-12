@@ -12,13 +12,16 @@ HackerRank Orchestrate December 2026, "Are the Campaigns Working?". Build an age
 - My digest of the task and scoring: [docs/problem_understanding.md](docs/problem_understanding.md)
 - Schemas, joins and data traps: [docs/data_model.md](docs/data_model.md)
 - Output JSON shapes: [dataset/output_json.md](dataset/output_json.md)
+- Architecture and the decision rules the code encodes: [docs/solution_design.md](docs/solution_design.md)
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `code/main.py` | Agent entry point. Writes `output.csv` at the repo root. Empty stub today. |
-| `code/evaluation/main.py` | Evaluator. Writes `code/evaluation/evaluation.md` and `usage_report.md`. Empty stub today. |
+| `code/main.py` | Agent entry point. Writes `output.csv` at the repo root and traces to `code/traces/`. `--offline` runs without a model. |
+| `code/adplan/` | `data` (load), `metrics` + `engine` (deterministic rules), `evidence` (pack and citations), `agent` + `prompts` (model loop), `verify` (hard checks), `creative` (frames), `offline` (baseline). |
+| `code/evaluation/main.py` | Evaluator. Writes `code/evaluation/evaluation.md` and `usage_report.md`. `sample_check.py` compares with the worked samples. |
+| `code/tests/` | pytest suite. No API calls. |
 | `code/requirements.txt`, `code/.env.example`, `code/README.md` | Ship inside `code.zip`. |
 | `dataset/` | Supplied inputs. Read-only. Never edit, including `dataset/output.csv` (header template). |
 | `docs/` | Working notes for this fork. Not part of the submission. |
@@ -30,8 +33,10 @@ HackerRank Orchestrate December 2026, "Are the Campaigns Working?". Build an age
 - Setup: `uv venv .venv` then `uv pip install --python .venv -r code/requirements.txt`
 - Run: `.venv/Scripts/python code/main.py`
 - Tests: `.venv/Scripts/python -m pytest code`
+- After any engine change run `.venv/Scripts/python -X utf8 code/evaluation/sample_check.py`. It must report 37/37.
+- Dev runs (`--samples`, `--cases`, `--offline --output ...`) write to `output.*.csv` and `code/traces-dev/`, both gitignored. Only a full model run writes `output.csv` and `code/traces/`.
 - `ffmpeg` and `ffprobe` are on `PATH` for extracting video frames at segment timestamps.
-- Secrets go in `.env` at the repo root (gitignored). No API key is configured yet.
+- Secrets go in `.env` at the repo root (gitignored).
 - The Windows console is cp1252. Dataset text has curly quotes, en dashes and emoji, so run Python with `-X utf8` and open files with `encoding="utf-8"`.
 
 ## Rules for the solution

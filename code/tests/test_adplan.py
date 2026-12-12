@@ -1,0 +1,194 @@
+"""Regression tests. Run from the repo root: python -m pytest code"""
+from __future__ import annotations
+
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+CODE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CODE_DIR))
+sys.path.insert(0, str(CODE_DIR / "evaluation"))
+
+from adplan import offline  # noqa: E402
+from adplan.agent import AgentConfig, Planner, calculate  # noqa: E402
+from adplan.data import Store  # noqa: E402
+from adplan.engine import Directives, allocate, build_cells  # noqa: E402
+from adplan.evidence import build_pack, render_pack  # noqa: E402
+from adplan.verify import OUTPUT_COLUMNS, assemble, resolve_source  # noqa: E402
+from sample_check import compare, engine_row  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def store() -> Store:
+    return Store()
+
+
+def booking(store, case_id, directives=None):
+    req = store.requests[case_id]
+    dv = Directives.from_dict(directives)
+    return {(a["ad_variant_id"], a["allocation_usd"]) for a in allocate(req, build_cells(store, req, dv), dv)}
+
+
+def test_engine_reproduces_every_worked_sample(store):
+    with open(store.dataset / "sample_output.csv", encoding="utf-8", newline="") as fh:
+        expected = {r["case_id"]: r for r in csv.DictReader(fh)}
+    assert len(expected) == 37
+    wrong = {cid: compare(exp, engine_row(store, cid)) for cid, exp in expected.items()}
+    assert not {cid: d for cid, d in wrong.items() if d}
+
+
+def test_dashboard_export_does_not_replace_signed_count(store):
+    # case_164: signed 23 before the cutoff, a dashboard export of 27 on the cutoff day, signed 13 after it.
+    req = store.requests["case_164"]
+    cell = next(c for c in build_cells(store, req) if c["ad_id"] == "ad_01")
+    assert cell["qualifying_outcomes"] == 23
+    assert booking(store, "case_164") == {("ad_01", 120)}
+
+
+def test_limit_in_force_is_latest_effective_at_cutoff(store):
+    # case_62: the current limit closes ad_135, so ad_136 takes the booking.
+    assert booking(store, "case_62") == {("ad_136", 62)}
+
+
+def test_zero_outcomes_give_no_usable_cost(store):
+    assert booking(store, "case_55") == {("ad_47", 60)}
+
+
+def test_directives_change_the_booking(store):
+    assert booking(store, "case_43", {"min_confirmed_outcomes": 9}) == {("ad_41", 160)}
+    shared = {"shared_caps": [{"ad_ids": ["ad_135", "ad_136"], "cap_usd": 110, "reason": "shared cap"}]}
+    assert booking(store, "case_82", shared) == {("ad_135", 72), ("ad_136", 38)}
+    terms = {"unit_values": {"ad_09": 22, "ad_10": 25}, "subtract_incentive": False}
+    assert booking(store, "case_36", terms) == {("ad_09", 125)}
+
+
+def test_no_record_after_the_cutoff_is_citable(store):
+    checked = 0
+    for req in store.scored:
+        for d in store.case_deliveries(req.case_id):
+            for r in store.outcomes_by_delivery.get(d["delivery_id"], []):
+                ok, _ = resolve_source(store, req, r["report_id"])
+                assert ok == (r["reported_on"] <= req.as_of)
+                checked += 1
+    assert checked > 500
+
+
+def test_prompt_never_contains_a_record_from_after_the_cutoff(store):
+    late: dict[str, str] = {}
+    for table, key in ((store.outcomes_by_delivery, "report_id"), (store.secondary_by_delivery, "report_id"),
+                       (store.segments_by_delivery, "segment_report_id"), (store.limits_by_scope, "limit_id")):
+        for rows in table.values():
+            for r in rows:
+                late[r[key]] = r["reported_on"]
+    leaks = []
+    for req in store.scored + store.samples:
+        text = render_pack(build_pack(store, req))
+        for rid in set(re.findall(r"(?:outcome-report|secondary-report|video-segment|ad-limit)_\d+", text)):
+            if late.get(rid, "") > req.as_of:
+                leaks.append((req.case_id, rid))
+    assert not leaks
+
+
+def test_verifier_rejects_bad_bookings(store):
+    req = store.requests["case_01"]
+    good = offline.submission(store, req)
+    assert assemble(store, req, good)["problems"] == []
+
+    over = json.loads(json.dumps(good))
+    over["allocations"][0]["allocation_usd"] = req.budget_usd + 500
+    problems = " ".join(assemble(store, req, over)["problems"])
+    assert "cap" in problems and "budget" in problems
+
+    cells = build_cells(store, req)
+    blocked = next(c for c in cells if c["scope"]["eligible"] == 1 and not c["fundable"])
+    unproven = json.loads(json.dumps(good))
+    unproven["allocations"] = [{"ad_variant_id": blocked["ad_id"], "scope_id": blocked["scope_id"], "allocation_usd": 1}]
+    assert any("not fundable" in p for p in assemble(store, req, unproven)["problems"])
+
+    cited = json.loads(json.dumps(good))
+    cited["extra_evidence"] = [{"source_id": "outcome-report_999999", "detail": "made up"}]
+    assert any("evidence reference rejected" in p for p in assemble(store, req, cited)["problems"])
+
+
+def test_offline_rows_meet_the_output_contract(store):
+    for req in store.scored:
+        result = assemble(store, req, offline.submission(store, req))
+        assert result["problems"] == [], req.case_id
+        row = result["row"]
+        assert list(row) == OUTPUT_COLUMNS
+        for column, value in row.items():
+            assert "\n" not in value
+            if column.endswith("_json"):
+                parsed = json.loads(value)
+                assert isinstance(parsed, list) and all(isinstance(v, dict) for v in parsed)
+        spent = sum(a["allocation_usd"] for a in json.loads(row["allocations_json"]))
+        assert abs(float(row["unallocated_budget_usd"]) - (req.budget_usd - spent)) < 0.005
+        assert spent <= req.budget_usd + 0.005
+
+
+def test_calculate_is_exact_and_safe():
+    assert calculate("floor(150 / 1453.08 * 108)") == 11
+    assert calculate("280 * 22 - 1,340.64") == pytest.approx(4819.36)
+    for bad in ("__import__('os')", "a + 1", "open('x')", "2 ** 9999"):
+        with pytest.raises((ValueError, SyntaxError)):
+            calculate(bad)
+
+
+class FakeClient:
+    """Stands in for the Anthropic client: replays scripted responses and records requests."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.requests = []
+        self.messages = SimpleNamespace(create=self._create)
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.requests.append(kwargs)
+        blocks = self.script.pop(0)
+        return SimpleNamespace(
+            content=blocks, model="fake-model",
+            stop_reason="tool_use" if any(b.type == "tool_use" for b in blocks) else "end_turn",
+            usage=SimpleNamespace(input_tokens=100, output_tokens=20, cache_creation_input_tokens=0, cache_read_input_tokens=0))
+
+
+def tool_use(name, args, n):
+    return SimpleNamespace(type="tool_use", name=name, input=args, id=f"toolu_{n}")
+
+
+def test_agent_loop_retries_after_a_rejected_plan(store):
+    req = store.requests["case_01"]
+    good = offline.submission(store, req)
+    bad = json.loads(json.dumps(good))
+    bad["allocations"][0]["allocation_usd"] = 9999
+    client = FakeClient([
+        [SimpleNamespace(type="text", text="Checking the numbers."), tool_use("calculate", {"expression": "72 / 12"}, 1)],
+        [tool_use("submit_plan", bad, 2)],
+        [tool_use("submit_plan", good, 3)],
+    ])
+    planner = Planner(store, AgentConfig(model="fake-model", refusal_fallbacks=False), client=client)
+    trace = planner.run_case(req)
+
+    assert trace["mode"] == "agent" and trace["stop"] == "submitted" and trace["problems"] == []
+    tools = [(s["tool"], s["is_error"]) for s in trace["steps"] if s["type"] == "tool"]
+    assert tools == [("calculate", False), ("submit_plan", True), ("submit_plan", False)]
+    assert trace["usage"]["calls"] == 3 and trace["usage"]["input_tokens"] == 300
+    assert json.loads(trace["row"]["allocations_json"]) == json.loads(assemble(store, req, good)["row"]["allocations_json"])
+    # The evidence pack is in the first user message.
+    first = client.requests[0]["messages"][0]["content"]
+    assert req.question in first and "Evidence pack" in first
+
+
+def test_agent_falls_back_to_baseline_when_no_plan_is_accepted(store):
+    req = store.requests["case_01"]
+    bad = offline.submission(store, req)
+    bad["allocations"][0]["allocation_usd"] = 9999
+    client = FakeClient([[tool_use("submit_plan", bad, n)] for n in range(3)])
+    trace = Planner(store, AgentConfig(model="fake-model", refusal_fallbacks=False), client=client).run_case(req)
+    assert trace["mode"] == "agent_fallback" and trace["fallback_reason"] == "submit_attempts_exhausted"
+    assert trace["problems"] == [] and trace["rejected_problems"]
