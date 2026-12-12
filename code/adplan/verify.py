@@ -81,6 +81,58 @@ def _str_list(value) -> list[str] | None:
     return None
 
 
+# Tool arguments come from the model. These helpers coerce the shapes a model plausibly sends (a JSON
+# string for a list, one object for a list, a one-item list for an ID) and never raise on the rest:
+# a malformed value becomes a problem the model can fix, not an exception that ends the case.
+
+def _as_list(value, what: str) -> tuple[list, list[str]]:
+    if value is None:
+        return [], []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else []
+        except json.JSONDecodeError:
+            return [], [f"{what} must be a list, got the string {value[:80]!r}"]
+    if isinstance(value, dict):
+        return [value], []
+    if isinstance(value, list):
+        return value, []
+    return [], [f"{what} must be a list, got {type(value).__name__}"]
+
+
+def _as_id(value) -> str | None:
+    """A record ID as a string. None stays None so a null ad_variant_id keeps its meaning."""
+    if value is None:
+        return None
+    if isinstance(value, list) and len(value) == 1:
+        return _as_id(value[0])
+    return str(value).strip()
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return " ".join(_as_text(v) for v in value)
+    return str(value)
+
+
+def _amount(value, what: str) -> float:
+    if isinstance(value, str):
+        value = value.strip().replace("$", "").replace(",", "")
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{what} must be a number, got {value!r}")
+    amount = float(value)
+    if not math.isfinite(amount):
+        raise ValueError(f"{what} must be a finite number, got {value!r}")
+    return amount
+
+
+def _short(value, limit: int = 160) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def check_allocations(req: Request, pack: dict, allocations: list[dict]) -> list[str]:
     """Hard constraints on the booking: eligibility, evidence, caps, budget."""
     problems = []
@@ -126,26 +178,31 @@ def check_allocations(req: Request, pack: dict, allocations: list[dict]) -> list
 
 
 def normalize_allocations(raw) -> tuple[list[dict], list[str]]:
-    out, problems = [], []
-    for a in raw or []:
+    items, problems = _as_list(raw, "allocations")
+    out = []
+    for a in items:
         try:
-            ad = a.get("ad_variant_id") or a.get("ad_id")
-            sid = a.get("scope_id") or (a.get("scope") or {}).get("scope_id")
-            amount = float(a.get("allocation_usd"))
+            if not isinstance(a, dict):
+                raise ValueError("each allocation must be an object with ad_variant_id, scope_id and allocation_usd")
+            scope = a.get("scope")
+            ad = _as_id(a.get("ad_variant_id") or a.get("ad_id"))
+            sid = _as_id(a.get("scope_id") or (scope.get("scope_id") if isinstance(scope, dict) else scope))
+            amount = _amount(a.get("allocation_usd"), "allocation_usd")
             if not ad or not sid:
                 raise ValueError("missing ad_variant_id or scope_id")
-            out.append({"ad_variant_id": str(ad), "scope": {"scope_id": str(sid)}, "allocation_usd": clean(amount)})
-        except (TypeError, ValueError, AttributeError) as exc:
-            problems.append(f"bad allocation entry {a!r}: {exc}")
+            out.append({"ad_variant_id": ad, "scope": {"scope_id": sid}, "allocation_usd": clean(amount)})
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+            problems.append(f"bad allocation entry {_short(a)}: {exc}")
     return out, problems
 
 
 def normalize_comparisons(store: Store, req: Request, pack: dict, raw, unallocated: float) -> tuple[list[dict], list[str]]:
     known = {c["comparison_id"]: c for c in pack["comparisons"]}
-    out, problems = [], []
-    for item in raw or []:
+    items, problems = _as_list(raw, "comparisons")
+    out = []
+    for item in items:
         if not isinstance(item, dict):
-            problems.append(f"comparison entry must be an object: {item!r}")
+            problems.append(f"comparison entry must be an object: {_short(item)}")
             continue
         entry = {k: v for k, v in item.items() if v is not None or k == "comparison_id"}
         status = entry.get("status")
@@ -158,7 +215,7 @@ def normalize_comparisons(store: Store, req: Request, pack: dict, raw, unallocat
                 problems.append(f"{status} comparison needs a non-empty list of strings for '{key}'")
             entry[key] = lst or []
         if status == "analyzed":
-            cid = entry.get("comparison_id")
+            cid = entry["comparison_id"] = _as_id(entry.get("comparison_id"))
             if cid not in known:
                 problems.append(f"analyzed comparison_id {cid!r} is not a completed comparison of this case (known: {sorted(known)})")
                 continue
@@ -179,25 +236,28 @@ def normalize_comparisons(store: Store, req: Request, pack: dict, raw, unallocat
                 problems.append("proposed comparison needs a 'decision_rule' covering the primary and the secondary metric")
             if "estimated_cost_usd" in entry:
                 try:
-                    cost = float(entry["estimated_cost_usd"])
+                    cost = _amount(entry["estimated_cost_usd"], "estimated_cost_usd")
                     entry["estimated_cost_usd"] = clean(cost)
                     entry["available_for_test_usd"] = clean(unallocated)
                     entry["fits_budget"] = cost <= unallocated + EPS
-                except (TypeError, ValueError):
-                    problems.append("estimated_cost_usd must be a number")
+                except (TypeError, ValueError, OverflowError):
+                    problems.append("estimated_cost_usd must be a finite number")
         out.append(entry)
     return out, problems
 
 
 def normalize_creative(store: Store, req: Request, raw) -> tuple[list[dict], list[str]]:
     campaign_ads = {a["ad_id"] for a in store.ads_by_campaign.get(req.campaign_id, [])}
-    out, problems = [], []
-    for item in raw or []:
+    items, problems = _as_list(raw, "creative_recommendations")
+    out = []
+    for item in items:
         if not isinstance(item, dict):
-            problems.append(f"creative recommendation must be an object: {item!r}")
+            problems.append(f"creative recommendation must be an object: {_short(item)}")
             continue
         entry = {k: v for k, v in item.items() if v is not None or k == "ad_variant_id"}
-        entry.setdefault("ad_variant_id", None)
+        entry["ad_variant_id"] = _as_id(entry.get("ad_variant_id"))
+        if "source_id" in entry:
+            entry["source_id"] = _as_id(entry["source_id"])
         if entry["ad_variant_id"] is not None and entry["ad_variant_id"] not in campaign_ads:
             problems.append(f"creative recommendation names {entry['ad_variant_id']}, which is not an ad of {req.campaign_id}")
         for key in ("element", "proposed_change"):
@@ -210,9 +270,12 @@ def normalize_creative(store: Store, req: Request, raw) -> tuple[list[dict], lis
 def assemble(store: Store, req: Request, submission: dict) -> dict:
     """Build the output row for a submission and list what is wrong with it."""
     problems: list[str] = []
+    if not isinstance(submission, dict):
+        problems.append(f"the plan must be a JSON object, got {type(submission).__name__}")
+        submission = {}
     try:
         dv = Directives.from_dict(submission.get("directives"))
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
         problems.append(f"bad directives: {exc}")
         dv = Directives()
     pack = build_pack(store, req, dv)
@@ -231,8 +294,13 @@ def assemble(store: Store, req: Request, submission: dict) -> dict:
     refs = standard_refs(pack, allocations)
     seen = {r["source_id"] for r in refs}
     extra_ids = []
-    for item in submission.get("extra_evidence") or []:
-        sid, detail = str(item.get("source_id", "")).strip(), str(item.get("detail", "")).strip()
+    items, p = _as_list(submission.get("extra_evidence"), "extra_evidence")
+    problems += p
+    for item in items:
+        if not isinstance(item, dict):
+            problems.append(f"extra_evidence entries must be objects with source_id and detail, got {_short(item)}")
+            continue
+        sid, detail = _as_id(item.get("source_id")) or "", _as_text(item.get("detail")).strip()
         ok, why = resolve_source(store, req, sid)
         if not ok:
             problems.append(f"evidence reference rejected: {why}")
@@ -259,7 +327,7 @@ def assemble(store: Store, req: Request, submission: dict) -> dict:
             if not ok:
                 problems.append(f"creative recommendation source rejected: {why}")
 
-    rationale = " ".join(str(submission.get("rationale", "")).split())
+    rationale = " ".join(_as_text(submission.get("rationale")).split())
     if not rationale:
         problems.append("rationale is empty")
 

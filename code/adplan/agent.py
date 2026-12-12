@@ -8,19 +8,39 @@ breaks eligibility, a cap, the budget or the cutoff, and the model fixes it.
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import operator
 import os
+import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import creative, offline
 from .backends import default_model, error_classes, make_backend, resolve_provider
-from .data import Request, Store
+from .data import REPO_ROOT, Request, Store
 from .engine import Directives
 from .evidence import build_pack, render_cells, render_pack
 from .prompts import SYSTEM_PROMPT, user_prompt
-from .verify import assemble
+from .verify import _as_id, assemble
+
+DIRECTIVE_ERRORS = (KeyError, TypeError, ValueError, AttributeError, OverflowError)
+REASONING_CHARS = 4000
+
+
+def short_traceback(limit: int) -> str:
+    """The traceback of the exception being handled, for a trace: its last `limit` characters, with the repo,
+    the Python install and the home directory replaced by short labels, so traces shipped in code.zip carry
+    no local paths."""
+    text = traceback.format_exc()
+    paths = [(str(REPO_ROOT), "<repo>"), (sys.prefix, "<venv>"), (sys.base_prefix, "<python>"), (str(Path.home()), "~")]
+    for path, label in sorted(paths, key=lambda p: -len(p[0])):
+        if path:
+            text = text.replace(path, label)
+    return text[-limit:]
 
 @dataclass
 class AgentConfig:
@@ -146,6 +166,13 @@ def calculate(expression: str) -> float:
     return ev(ast.parse(expression.replace("$", "").replace(",", ""), mode="eval"))
 
 
+def prompt_fingerprint(max_tokens: int) -> str:
+    """Identifies what the model was asked: the system prompt, the tool schemas and the output cap.
+    --resume reuses a finished trace only when this matches the current code."""
+    text = SYSTEM_PROMPT + json.dumps(TOOLS, sort_keys=True) + str(max_tokens)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
 class Usage:
     """Thread-safe token counters per model."""
 
@@ -164,6 +191,9 @@ class Usage:
         reported = getattr(usage, "cost", None)
         if isinstance(reported, (int, float)) and not isinstance(reported, bool):
             row["reported_cost_usd"] = float(reported)
+        retries = int(getattr(usage, "rate_limit_retries", 0) or 0)
+        if retries:
+            row["rate_limit_retries"] = retries
         with self._lock:
             total = self.by_model.setdefault(model, {})
             for k, v in row.items():
@@ -207,6 +237,12 @@ class Planner:
         self.backend = make_backend(self.config.provider, client=client, refusal_fallbacks=self.config.refusal_fallbacks,
                                     vision=self.config.vision)
         self.usage = Usage()
+        self.fingerprint = prompt_fingerprint(self.config.max_tokens)
+
+    def run_identity(self) -> dict:
+        """What a trace must match to be reused by --resume."""
+        cfg = self.config
+        return {"provider": cfg.provider, "model": cfg.model, "effort": cfg.effort, "prompt_fingerprint": self.fingerprint}
 
     # -- model call -----------------------------------------------------------
 
@@ -218,17 +254,28 @@ class Planner:
     # -- tools ----------------------------------------------------------------
 
     def _run_tool(self, req: Request, name: str, args: dict, state: dict) -> tuple[list[dict] | str, bool, dict]:
-        """Returns (tool_result content, is_error, trace summary)."""
+        """Returns (tool_result content, is_error, trace summary). Never raises: an unexpected error in a tool
+        goes back to the model as a tool error it can correct. A failed submit_plan counts as an attempt."""
+        try:
+            return self._dispatch_tool(req, name, args, state)
+        except Exception as exc:  # noqa: BLE001 - malformed arguments must not end the case
+            if name == "submit_plan":
+                state["attempts"] += 1
+            error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            return (f"Tool error: {error}. Check the argument types against the tool schema and call again.", True,
+                    {"error": error, "traceback": short_traceback(1500)})
+
+    def _dispatch_tool(self, req: Request, name: str, args: dict, state: dict) -> tuple[list[dict] | str, bool, dict]:
         if "_invalid_json" in args:
             return "The tool arguments were not valid JSON. Call the tool again with a complete JSON object.", True, {"error": "invalid JSON arguments"}
         if name == "inspect_creative":
-            blocks, summary = creative.inspect(self.store, req.campaign_id, str(args.get("ad_id", "")), args.get("start_s"),
+            blocks, summary = creative.inspect(self.store, req.campaign_id, _as_id(args.get("ad_id")) or "", args.get("start_s"),
                                                args.get("end_s"), args.get("frames"))
             return blocks, "error" in summary, summary
         if name == "recompute_plan":
             try:
                 dv = Directives.from_dict(args.get("directives"))
-            except (KeyError, TypeError, ValueError) as exc:
+            except DIRECTIVE_ERRORS as exc:
                 return f"Bad directives: {exc}", True, {"error": str(exc)}
             pack = build_pack(self.store, req, dv)
             text = (f"Metric table with these directives:\n{render_cells(pack)}\n\nGreedy booking: {pack['baseline']['allocations']}; "
@@ -258,54 +305,72 @@ class Planner:
         started = time.time()
         pack = build_pack(self.store, req)
         trace = {"case_id": req.case_id, "mode": "agent", "provider": cfg.provider, "model": cfg.model, "effort": cfg.effort,
-                 "steps": retrieval_steps(req, pack),
+                 "prompt_fingerprint": self.fingerprint, "steps": retrieval_steps(req, pack),
                  "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}
         messages: list[dict] = [{"role": "user", "content": user_prompt(req, render_pack(pack))}]
         state = {"final": None, "last": None, "attempts": 0}
         nudged = False
         stop = "max_turns"
         fatal_errors, soft_errors = error_classes()
-        for _ in range(cfg.max_turns):
-            try:
-                response = self._create(messages)
-            except fatal_errors:
-                raise
-            except soft_errors as exc:
-                # Keep what the agent did so far in the trace, then fall back below.
-                trace["steps"].append({"type": "error", "error": f"{type(exc).__name__}: {str(exc)[:500]}"})
-                stop = f"api_error: {type(exc).__name__}"
-                break
-            used = self.usage.add(response.model or cfg.model, response.usage)
-            for k, v in used.items():
-                trace["usage"][k] = trace["usage"].get(k, 0) + v
-            text = " ".join(b.text for b in response.content if b.type == "text").strip()
-            trace["steps"].append({"type": "model", "stop_reason": response.stop_reason, "served_by": response.model,
-                                   "text": text[:2000], "usage": used})
-            if response.stop_reason == "refusal":
-                stop = "refusal"
-                break
-            messages.append({"role": "assistant", "content": response.content})
-            calls = [b for b in response.content if b.type == "tool_use"]
-            if not calls:
-                if nudged:
-                    stop = "no_submission"
+        try:
+            for _ in range(cfg.max_turns):
+                try:
+                    response = self._create(messages)
+                except fatal_errors:
+                    raise
+                except soft_errors as exc:
+                    # Keep what the agent did so far in the trace, then fall back below.
+                    error = {"type": "error", "error": f"{type(exc).__name__}: {str(exc)[:500]}"}
+                    if getattr(exc, "rate_limit_retries", None):
+                        error["rate_limit_retries"] = exc.rate_limit_retries
+                    trace["steps"].append(error)
+                    stop = f"api_error: {type(exc).__name__}"
                     break
-                nudged = True
-                messages.append({"role": "user", "content": "Call submit_plan with the final plan now."})
-                continue
-            results = []
-            for call in calls:
-                args = call.input if isinstance(call.input, dict) else {}
-                content, is_error, summary = self._run_tool(req, call.name, args, state)
-                trace["steps"].append({"type": "tool", "tool": call.name, "input": args, "is_error": is_error, "result": summary})
-                results.append({"type": "tool_result", "tool_use_id": call.id, "content": content, "is_error": is_error})
-            messages.append({"role": "user", "content": results})
-            if state["final"] is not None:
-                stop = "submitted"
-                break
-            if state["attempts"] >= cfg.max_submit_attempts:
-                stop = "submit_attempts_exhausted"
-                break
+                used = self.usage.add(response.model or cfg.model, response.usage)
+                for k, v in used.items():
+                    trace["usage"][k] = trace["usage"].get(k, 0) + v
+                text = " ".join(b.text for b in response.content if b.type == "text").strip()
+                step = {"type": "model", "stop_reason": response.stop_reason, "served_by": response.model, "text": text[:2000], "usage": used}
+                # Reasoning is recorded for the trace and never sent back: the OpenAI-compatible request drops it, and
+                # Anthropic thinking blocks go back unchanged inside response.content as the API requires.
+                reasoning = "\n".join((getattr(b, "thinking", None) or getattr(b, "text", None) or "")
+                                      for b in response.content if b.type == "thinking").strip()
+                if reasoning:
+                    step["reasoning"] = reasoning[:REASONING_CHARS]
+                trace["steps"].append(step)
+                if "reply_fields" not in trace and getattr(response, "message_fields", None) is not None:
+                    trace["reply_fields"] = response.message_fields      # which reply fields the endpoint sends, recorded once
+                if response.stop_reason == "refusal":
+                    stop = "refusal"
+                    break
+                messages.append({"role": "assistant", "content": response.content})
+                calls = [b for b in response.content if b.type == "tool_use"]
+                if not calls:
+                    if nudged:
+                        stop = "no_submission"
+                        break
+                    nudged = True
+                    messages.append({"role": "user", "content": "Call submit_plan with the final plan now."})
+                    continue
+                results = []
+                for call in calls:
+                    args = call.input if isinstance(call.input, dict) else {}
+                    content, is_error, summary = self._run_tool(req, call.name, args, state)
+                    trace["steps"].append({"type": "tool", "tool": call.name, "input": args, "is_error": is_error, "result": summary})
+                    results.append({"type": "tool_result", "tool_use_id": call.id, "content": content, "is_error": is_error})
+                messages.append({"role": "user", "content": results})
+                if state["final"] is not None:
+                    stop = "submitted"
+                    break
+                if state["attempts"] >= cfg.max_submit_attempts:
+                    stop = "submit_attempts_exhausted"
+                    break
+        except fatal_errors:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an odd reply or a bug must not end the run; the paid steps stay in the trace
+            trace["steps"].append({"type": "error", "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+                                   "traceback": short_traceback(3000)})
+            stop = f"internal_error: {type(exc).__name__}"
         trace["stop"] = stop
         trace["seconds"] = round(time.time() - started, 1)
         if state["final"] is not None:

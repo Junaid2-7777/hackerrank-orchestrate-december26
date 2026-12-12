@@ -21,4 +21,5 @@ __pycache__/
 /.cache/
 /output*.csv
 /code/traces-dev/
+/code/traces-cases/
 /code/traces/

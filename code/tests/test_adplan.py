@@ -64,19 +64,80 @@ def test_directives_change_the_booking(store):
     assert booking(store, "case_43", {"min_confirmed_outcomes": 9}) == {("ad_41", 160)}
     shared = {"shared_caps": [{"ad_ids": ["ad_135", "ad_136"], "cap_usd": 110, "reason": "shared cap"}]}
     assert booking(store, "case_82", shared) == {("ad_135", 72), ("ad_136", 38)}
-    terms = {"unit_values": {"ad_09": 22, "ad_10": 25}, "subtract_incentive": False}
+
+
+def test_net_value_terms_rank_the_cells(store):
+    # case_36: the question gives $22 per unit for ad_09 and $25 for ad_11, already net of incentives.
+    req = store.requests["case_36"]
+    terms = {"unit_values": {"ad_09": 22, "ad_11": 25}, "subtract_incentive": False}
+    values = {c["ad_id"]: c["primary"]["value"] for c in build_cells(store, req, Directives.from_dict(terms))}
+    assert values["ad_09"] == pytest.approx(4819.36) and values["ad_11"] == pytest.approx(4259.36)
     assert booking(store, "case_36", terms) == {("ad_09", 125)}
+    # A higher unit value for ad_11 must flip the booking, so the ranking is really compared.
+    assert booking(store, "case_36", {"unit_values": {"ad_09": 22, "ad_11": 99}, "subtract_incentive": False}) == {("ad_11", 125)}
+
+
+# ---- families verified correct in the review; frozen so engine changes cannot regress them ----
+
+
+def test_limit_states_at_the_cutoff_are_frozen(store):
+    counts: dict[str, int] = {}
+    for req in store.scored:
+        for c in build_cells(store, req):
+            for lim in c["limits"]:
+                counts[lim["state"]] = counts.get(lim["state"], 0) + 1
+    assert counts == {"current": 414, "future": 68, "superseded": 184}
+
+
+def test_minimum_confirmed_outcomes_rule_matches_the_baseline(store):
+    # The 40 "at least N confirmed" questions: the default rules already book what the directive books.
+    cases = [(r.case_id, int(m.group(1))) for r in store.scored if (m := re.search(r"at least (\d+) confirmed", r.question, re.I))]
+    assert len(cases) == 40
+    differ = [cid for cid, n in cases if booking(store, cid) != booking(store, cid, {"min_confirmed_outcomes": n})]
+    assert not differ
+
+
+def test_rounding_matches_the_samples():
+    from adplan.metrics import clean
+    assert clean(82 / 16) == 5.12          # dataset/sample_output.csv, case_02
+    assert clean(110.0) == 110 and isinstance(clean(110.0), int)
+
+
+def test_pending_audit_defers_the_ad(store):
+    # case_189: ad_140's audit is pending at the cutoff, so it is deferred and the settled ad_139 takes the budget.
+    cells = {c["ad_id"]: c for c in build_cells(store, store.requests["case_189"]) if c["scope_id"] == "scope_415"}
+    assert not cells["ad_140"]["fundable"] and "secondary pending" in cells["ad_140"]["blockers"]
+    assert cells["ad_139"]["fundable"]
+    assert booking(store, "case_189") == {("ad_139", 130)}
 
 
 def test_no_record_after_the_cutoff_is_citable(store):
-    checked = 0
+    checked = {"outcome": 0, "secondary": 0, "segment": 0, "limit": 0, "comparison": 0}
     for req in store.scored:
-        for d in store.case_deliveries(req.case_id):
-            for r in store.outcomes_by_delivery.get(d["delivery_id"], []):
-                ok, _ = resolve_source(store, req, r["report_id"])
-                assert ok == (r["reported_on"] <= req.as_of)
-                checked += 1
-    assert checked > 500
+        deliveries = store.case_deliveries(req.case_id)
+        for d in deliveries:
+            did = d["delivery_id"]
+            for kind, rows, key in (("outcome", store.outcomes_by_delivery.get(did, []), "report_id"),
+                                    ("secondary", store.secondary_by_delivery.get(did, []), "report_id"),
+                                    ("segment", store.segments_by_delivery.get(did, []), "segment_report_id")):
+                for r in rows:
+                    ok, why = resolve_source(store, req, r[key])
+                    assert ok == (r["reported_on"] <= req.as_of), (req.case_id, r[key], why)
+                    checked[kind] += 1
+        for scope in store.case_scopes(req.case_id):
+            for lim in store.limits_by_scope.get(scope["scope_id"], []):
+                ok, why = resolve_source(store, req, lim["limit_id"])
+                assert ok == (lim["reported_on"] <= req.as_of), (req.case_id, lim["limit_id"], why)
+                checked["limit"] += 1
+        ids = {d["delivery_id"] for d in deliveries}
+        for cid in {a["comparison_id"] for did in ids for a in store.ab_by_delivery.get(did, [])}:
+            rows = [r for r in store.ab_by_comparison[cid] if r["delivery_id"] in ids]
+            ok, why = resolve_source(store, req, cid)
+            assert ok == any(r["reported_on"] <= req.as_of for r in rows), (req.case_id, cid, why)
+            checked["comparison"] += 1
+        for cmp_ in build_pack(store, req)["comparisons"]:
+            assert resolve_source(store, req, cmp_["comparison_id"])[0], (req.case_id, cmp_["comparison_id"])
+    assert checked["outcome"] > 500 and all(checked.values()), checked
 
 
 def test_prompt_never_contains_a_record_from_after_the_cutoff(store):

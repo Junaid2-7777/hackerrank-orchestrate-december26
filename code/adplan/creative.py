@@ -4,8 +4,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
+import os
+import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -15,7 +19,51 @@ from .data import REPO_ROOT, Store
 CACHE_DIR = REPO_ROOT / ".cache" / "frames"
 MAX_SIDE = 768
 MAX_FRAMES = 8
+DEFAULT_FRAMES = 6
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
+
+_CLOCK = re.compile(r"(?:(\d+):)?(\d+):(\d+(?:\.\d*)?)")
+_SECONDS = re.compile(r"([-+]?\d+(?:\.\d*)?|[-+]?\.\d+)\s*(?:s|secs?|seconds?)?")
+
+
+def parse_seconds(value, name: str) -> float | None:
+    """A timestamp argument in seconds. Accepts numbers, "4.5", "4.5s" and clock times such as "0:04" or "00:03.250"."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        text = value.strip().lower()
+        clock, plain = _CLOCK.fullmatch(text), _SECONDS.fullmatch(text)
+        if clock:
+            hours, minutes, secs = clock.groups()
+            seconds = int(hours or 0) * 3600 + int(minutes) * 60 + float(secs)
+        elif plain:
+            seconds = float(plain.group(1))
+        else:
+            raise ValueError(f"{name} must be a number of seconds or mm:ss, got {value!r}")
+    else:
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}")
+    if not math.isfinite(seconds):
+        raise ValueError(f"{name} must be a finite number of seconds, got {value!r}")
+    return seconds
+
+
+def parse_frames(value) -> int:
+    """How many frames to sample. Missing or 0 means the default; the result is clamped to 1..MAX_FRAMES by the caller."""
+    if value is None or value == 0 or (isinstance(value, str) and not value.strip()):
+        return DEFAULT_FRAMES
+    if isinstance(value, bool):
+        raise ValueError(f"frames must be a whole number from 1 to {MAX_FRAMES}, got {value!r}")
+    try:
+        number = float(value.strip()) if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"frames must be a whole number from 1 to {MAX_FRAMES}, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"frames must be a whole number from 1 to {MAX_FRAMES}, got {value!r}")
+    return int(number) or DEFAULT_FRAMES
 
 
 def _jpeg_block(data: bytes) -> dict:
@@ -35,30 +83,69 @@ def _shrink(data: bytes) -> bytes:
 def probe_duration(path: Path) -> float | None:
     if not shutil.which("ffprobe"):
         return None
-    res = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                         capture_output=True, text=True, timeout=60)
     try:
-        return float(res.stdout.strip())
-    except ValueError:
+        res = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                             capture_output=True, text=True, timeout=60)
+        duration = float(res.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
+def _readable_jpeg(data: bytes) -> bool:
+    """Decode the whole image. Image.verify() passes a truncated JPEG; load() does not."""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+        return True
+    except Exception:  # noqa: BLE001 - PIL raises OSError, SyntaxError or ValueError for damaged files
+        return False
 
 
 def frame_at(path: Path, seconds: float) -> bytes | None:
-    """One JPEG frame at `seconds` from the start of the original video."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    """One JPEG frame at `seconds` from the start of the original video.
+
+    Frames are cached on disk. The cache is best effort: a damaged cached file is
+    deleted and extracted again, and a new file is written under a temporary name
+    and renamed, so an interrupted write never leaves a partial frame behind.
+    """
     key = hashlib.sha1(f"{path.name}|{seconds:.3f}|{MAX_SIDE}".encode()).hexdigest()[:20]
     cached = CACHE_DIR / f"{key}.jpg"
-    if cached.exists():
-        return cached.read_bytes()
+    try:
+        data = cached.read_bytes() if cached.exists() else None
+    except OSError:
+        data = None
+    if data is not None:
+        if _readable_jpeg(data):
+            return data
+        try:
+            cached.unlink()
+        except OSError:
+            pass
     if not shutil.which("ffmpeg"):
         return None
-    res = subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", f"{seconds:.3f}", "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-        capture_output=True, timeout=120)
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{seconds:.3f}", "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            capture_output=True, timeout=120)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if res.returncode != 0 or not res.stdout:
         return None
-    data = _shrink(res.stdout)
-    cached.write_bytes(data)
+    try:
+        data = _shrink(res.stdout)
+    except Exception:  # noqa: BLE001 - ffmpeg wrote something PIL cannot read
+        return None
+    tmp = cached.with_name(f"{cached.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(data)
+        os.replace(tmp, cached)
+    except OSError:     # another worker holds the file open (Windows) or the cache is not writable: keep the frame in memory
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return data
 
 
@@ -101,6 +188,11 @@ def inspect(store: Store, campaign_id: str, ad_id: str, start_s: float | None = 
     ad = store.ads.get(ad_id)
     if ad is None or ad["campaign_id"] != campaign_id:
         return [{"type": "text", "text": f"{ad_id} is not an ad of {campaign_id}."}], {"error": "unknown ad"}
+    try:
+        start_s, end_s, frames = parse_seconds(start_s, "start_s"), parse_seconds(end_s, "end_s"), parse_frames(frames)
+    except ValueError as exc:
+        return [{"type": "text", "text": f"{exc}. Call inspect_creative again with start_s and end_s in seconds (e.g. 4.5) "
+                                         f"and frames as a whole number."}], {"ad_id": ad_id, "error": str(exc)}
     blocks: list[dict] = [{"type": "text", "text": f"{ad_id} [{ad['brand']}, {ad['ad_source']}] CTA: {ad['cta']}\nCopy: {ad['ad_copy']}"}]
     summary = {"ad_id": ad_id, "media": [], "frames": []}
     paths = store.media_paths(ad_id)
@@ -116,13 +208,14 @@ def inspect(store: Store, campaign_id: str, ad_id: str, start_s: float | None = 
         if path.suffix.lower() in VIDEO_SUFFIXES:
             duration = probe_duration(path)
             if duration is None:
-                blocks.append({"type": "text", "text": f"Video {rel}: ffmpeg/ffprobe is not available, so frames cannot be shown."})
+                blocks.append({"type": "text", "text": f"Video {rel}: ffmpeg/ffprobe is not available or could not read the file, "
+                                                       "so frames cannot be shown."})
                 continue
-            lo = max(0.0, float(start_s) if start_s is not None else 0.0)
-            hi = min(duration, float(end_s) if end_s is not None else duration)
+            lo = max(0.0, start_s if start_s is not None else 0.0)
+            hi = min(duration, end_s if end_s is not None else duration)
             if hi <= lo:
                 hi = min(duration, lo + 1.0)
-            n = max(1, min(MAX_FRAMES, int(frames) if frames else 6))
+            n = max(1, min(MAX_FRAMES, frames))
             # Sample inside the window, away from the exact edges.
             times = [lo + (hi - lo) * (i + 0.5) / n for i in range(n)]
             blocks.append({"type": "text", "text": f"Video {rel}, duration {duration:.2f}s. Audio is not available to this tool. "

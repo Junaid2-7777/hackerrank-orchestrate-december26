@@ -84,7 +84,27 @@ def _loads(row: dict, column: str, stage: Stage) -> list:
     return value
 
 
-def evaluate_case(store: Store, req: Request, row: dict | None, trace: dict | None) -> dict:
+def load_traces(cases: list[Request], traces_dir: Path) -> tuple[dict[str, dict], dict[str, str]]:
+    """Traces by case ID, plus the reason for each trace file that exists but cannot be read
+    (for example one cut short by an interrupted run). An unreadable trace never stops the evaluation."""
+    traces, errors = {}, {}
+    for req in cases:
+        path = traces_dir / f"{req.case_id}.json"
+        if not path.exists():
+            continue
+        try:
+            trace = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errors[req.case_id] = f"{type(exc).__name__}: {exc}"
+            continue
+        if isinstance(trace, dict):
+            traces[req.case_id] = trace
+        else:
+            errors[req.case_id] = f"expected a JSON object, got {type(trace).__name__}"
+    return traces, errors
+
+
+def evaluate_case(store: Store, req: Request, row: dict | None, trace: dict | None, trace_error: str | None = None) -> dict:
     ev, rs, dc = Stage(), Stage(), Stage()
     if row is None:
         dc.fail("no output row for this case")
@@ -92,7 +112,11 @@ def evaluate_case(store: Store, req: Request, row: dict | None, trace: dict | No
     notes: list[str] = []
 
     # The agent's own directives are replayed so its numbers can be checked under its stated assumptions.
-    directives = Directives.from_dict((trace or {}).get("directives"))
+    try:
+        directives = Directives.from_dict((trace or {}).get("directives"))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        dc.warn(f"the trace's directives cannot be read ({exc}); the plan is checked under the default rules")
+        directives = Directives()
     pack = build_pack(store, req, directives)
     default_pack = build_pack(store, req)
     used = {k: v for k, v in directives.to_dict().items() if v not in ({}, [], None, True)}
@@ -108,7 +132,7 @@ def evaluate_case(store: Store, req: Request, row: dict | None, trace: dict | No
     # ---- evidence -----------------------------------------------------------
     steps = (trace or {}).get("steps", [])
     if trace is None:
-        ev.warn("no agent trace found for this case")
+        ev.warn(f"trace unreadable ({trace_error})" if trace_error else "no agent trace found for this case")
     else:
         tools = {s.get("tool"): s for s in steps if s.get("type") == "retrieval"}
         if tools.get("get_brief", {}).get("campaign_id") != req.campaign_id:
@@ -343,14 +367,22 @@ def usage_from_traces(traces: dict[str, dict]) -> dict[tuple, dict]:
     """Token totals keyed by (provider, model actually served)."""
     keys = ("calls", "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     by_model: dict[tuple, dict] = {}
+
+    def add(key: tuple, usage: dict) -> None:
+        total = by_model.setdefault(key, {k: 0 for k in keys} | {"reported_cost_usd": 0.0})
+        for k in keys:
+            total[k] += int(usage.get(k, 0) or 0)
+        total["reported_cost_usd"] += float(usage.get("reported_cost_usd", 0) or 0)
+
     for t in traces.values():
         for step in t.get("steps", []):
             if step.get("type") == "model":
-                key = (t.get("provider") or "anthropic", step.get("served_by") or t.get("model") or "unknown")
-                total = by_model.setdefault(key, {k: 0 for k in keys} | {"reported_cost_usd": 0.0})
-                for k in keys:
-                    total[k] += int(step["usage"].get(k, 0))
-                total["reported_cost_usd"] += float(step["usage"].get("reported_cost_usd", 0) or 0)
+                add((t.get("provider") or "anthropic", step.get("served_by") or t.get("model") or "unknown"), step.get("usage") or {})
+        # Earlier attempts at the same case that a --resume rerun replaced were paid for too.
+        for attempt in t.get("previous_attempts") or []:
+            if isinstance(attempt, dict):
+                add((attempt.get("provider") or t.get("provider") or "anthropic",
+                     attempt.get("served_by") or attempt.get("model") or "unknown"), attempt.get("usage") or {})
     return by_model
 
 
@@ -469,13 +501,9 @@ def main(argv: list[str]) -> int:
         header_ok = reader.fieldnames == OUTPUT_COLUMNS
         rows_list = list(reader)
     rows = {r["case_id"]: r for r in rows_list}
-    traces = {}
-    for req in cases:
-        path = traces_dir / f"{req.case_id}.json"
-        if path.exists():
-            traces[req.case_id] = json.loads(path.read_text(encoding="utf-8"))
+    traces, trace_errors = load_traces(cases, traces_dir)
 
-    results = [evaluate_case(store, req, rows.get(req.case_id), traces.get(req.case_id)) for req in cases]
+    results = [evaluate_case(store, req, rows.get(req.case_id), traces.get(req.case_id), trace_errors.get(req.case_id)) for req in cases]
     reviews, judge_usage = ({}, {})
     if args.judge:
         reviews, judge_usage = judge_cases(store, cases, rows, args.workers)
@@ -486,7 +514,8 @@ def main(argv: list[str]) -> int:
         f"- Output file: `{output.name}`, {len(rows_list)} data rows for {len(cases)} requests.",
         f"- Header matches the contract: {'yes' if header_ok else 'NO'}. Duplicate case IDs: {len(rows_list) - len(rows)}. "
         f"Missing: {len(case_ids - set(rows))}. Unexpected: {len(set(rows) - case_ids)}. Line endings: {'CRLF found' if b'\r\n' in raw else 'LF'}.",
-        f"- Traces found: {len(traces)} of {len(cases)}.",
+        f"- Traces found: {len(traces)} of {len(cases)}." + (f" Unreadable: {len(trace_errors)} ({', '.join(sorted(trace_errors)[:10])})."
+                                                             if trace_errors else ""),
     ]
     if args.samples:
         from sample_check import compare

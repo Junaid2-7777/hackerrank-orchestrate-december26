@@ -27,8 +27,8 @@ Other entry points:
 | Command | What it does |
 | --- | --- |
 | `code/main.py --samples` | Runs the 37 worked samples to `output.samples.csv` and `code/traces-dev/`. |
-| `code/main.py --cases case_36,case_54` | Runs chosen cases to `output.dev.csv`. |
-| `code/main.py --resume` | Keeps finished traces and runs only the missing cases. |
+| `code/main.py --cases case_36,case_54` | Runs chosen cases to `output.dev.csv` and `code/traces-cases/` (also used by `--limit`). |
+| `code/main.py --resume` | Keeps finished traces made with the same provider, model, effort and prompt, and runs the rest. Prints how many it reused and how many it reran. |
 | `code/main.py --offline` | Deterministic baseline with no model calls. |
 | `code/main.py --workers 8` | Concurrent cases. Default 4. |
 | `code/evaluation/main.py --samples` | Evaluates the sample run and compares it with `dataset/sample_output.csv`. |
@@ -52,7 +52,7 @@ The work is split by what each side is good at. Code owns facts and arithmetic. 
 4. **Verify** (`adplan/verify.py`). A submission is rejected, with the reasons returned to the model, if it funds an ineligible scope, an ad with no delivery there, a cell without a confirmed outcome or with a missed or pending secondary metric, or if it exceeds a cell cap, scope cap, shared cap or the budget. Citations must exist, belong to the case and predate the cutoff. After three rejections the deterministic baseline is booked and the trace says so.
 5. **Write**. Decision metrics, the unallocated budget, comparison arm results and `available_for_test_usd` / `fits_budget` are always written by code from the records.
 
-Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every model turn with token counts, every tool call with its input and result, the directives used, and the final row.
+Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every model turn with token counts (and the model's reasoning, when the endpoint returns it), every tool call with its input and result, the directives used, and the final row. Traces and `output.csv` are written to a temporary file and renamed, so an interrupted run never leaves half a file.
 
 ## How comparisons are used
 
@@ -77,6 +77,9 @@ Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every
 - Arithmetic, caps and the verifier are deterministic. Model wording, creative observations and test designs vary between runs. Allocations can vary only where the question states a rule the baseline does not cover, and the verifier bounds them either way.
 - The planning model must accept tool calls and image input. On a text-only model set `ADPLAN_VISION=0`; creative advice then rests on copy alone.
 - If the API fails for one case after retries, that case books the deterministic baseline and its trace and verdict say so. A bad key or unknown model stops the run.
+- On a 429 rate limit the OpenAI-compatible backend waits as long as the server asks ("retry after N seconds" or `Retry-After`) plus up to 15 s of jitter, up to 12 times per call, and records the count as `rate_limit_retries` in the call's usage. Adaption rate-limited 8 workers, so the default is 4.
+- A malformed tool argument goes back to the model as an error it can fix. Any other unexpected error in a case books the deterministic baseline for that case (`agent_fallback`, with the traceback in the trace). If even that fails, the run writes the other rows to `output.partial.csv` and exits non-zero instead of writing `output.csv`.
+- Ctrl+C cancels the queued cases; the ones already running finish and save their traces. `--resume` then continues. A rerun keeps the token usage of the trace it replaces under `previous_attempts`, and the usage report counts it.
 
 ## Known limits
 

@@ -10,11 +10,94 @@ requirement) enter through `Directives`.
 """
 from __future__ import annotations
 
+import json
 import math
+import re
 from dataclasses import dataclass, field
 
 from .data import Request, Store, _id_key
 from .metrics import PRIMARY_UNITS, clean, meets, outcome_state, primary_value, secondary_state
+
+# Directive amounts are dollars or counts for one request. Anything larger is a malformed value, not a term.
+MAX_DIRECTIVE_NUMBER = 1e9
+
+
+def _decoded(value, what: str):
+    """Models sometimes send a nested object as a JSON string. Decode it, or say which field is wrong."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            raise ValueError(f"{what} must be JSON, got the string {text[:80]!r}") from None
+    return value
+
+
+def _mapping(value, what: str) -> dict:
+    value = _decoded(value, what)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} must be an object, got {type(value).__name__}")
+    return value
+
+
+def _entries(value, what: str) -> list:
+    value = _decoded(value, what)
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, list):
+        raise ValueError(f"{what} must be a list, got {type(value).__name__}")
+    return value
+
+
+def _number(value, what: str) -> float:
+    if isinstance(value, str):
+        try:
+            value = float(value.strip().replace("$", "").replace(",", ""))
+        except ValueError:
+            raise ValueError(f"{what} must be a number, got {value!r}") from None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} must be a number, got {value!r}")
+    value = float(value)
+    if not math.isfinite(value) or abs(value) > MAX_DIRECTIVE_NUMBER:
+        raise ValueError(f"{what} must be a finite number, got {value!r}")
+    return value
+
+
+def _ident(value, what: str) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    raise ValueError(f"{what} must be a record ID string, got {value!r}")
+
+
+def _ident_list(value, what: str) -> list[str]:
+    value = _decoded(value, what) if isinstance(value, str) and value.strip().startswith("[") else value
+    if isinstance(value, str):                       # "ad_135, ad_136"
+        value = [v for v in re.split(r"[\s,;+]+", value) if v]
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{what} must be a non-empty list of IDs, got {value!r}")
+    return [_ident(v, what) for v in value]
+
+
+def _flag(value, what: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ("true", "false", "yes", "no", "1", "0"):
+        return value.strip().lower() in ("true", "yes", "1")
+    raise ValueError(f"{what} must be true or false, got {value!r}")
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value)
 
 
 @dataclass
@@ -30,19 +113,50 @@ class Directives:
     report_overrides: dict[str, str] = field(default_factory=dict)    # delivery_id -> outcome report_id
 
     @classmethod
-    def from_dict(cls, raw: dict | None) -> "Directives":
-        raw = raw or {}
+    def from_dict(cls, raw: dict | str | None) -> "Directives":
+        """Parse directives from a tool call.
+
+        Takes the object, or the same object as a JSON string. A field with the
+        wrong type, or a number that is not finite, raises ValueError naming the
+        field, so the model gets an error it can fix instead of a crash.
+        """
+        raw = _mapping(raw, "directives")
+        unit_values = {_ident(k, "unit_values key"): _number(v, f"unit_values[{k!r}]")
+                       for k, v in _mapping(raw.get("unit_values"), "unit_values").items()}
+        minimum = raw.get("min_confirmed_outcomes")
+        shared_caps = []
+        for i, c in enumerate(_entries(raw.get("shared_caps"), "shared_caps")):
+            c = _mapping(c, f"shared_caps[{i}]")
+            if c.get("cap_usd") is None:
+                raise ValueError(f"shared_caps[{i}] needs cap_usd")
+            shared_caps.append({"ad_ids": _ident_list(c.get("ad_ids"), f"shared_caps[{i}].ad_ids"),
+                                "cap_usd": _number(c["cap_usd"], f"shared_caps[{i}].cap_usd"), "reason": _text(c.get("reason"))})
+        exclude = []
+        for i, e in enumerate(_entries(raw.get("exclude"), "exclude")):
+            if isinstance(e, str):                   # a bare ad ID
+                e = {"ad_id": e}
+            e = _mapping(e, f"exclude[{i}]")
+            scope = e.get("scope_id")
+            exclude.append({"ad_id": _ident(e.get("ad_id"), f"exclude[{i}].ad_id"),
+                            "scope_id": None if scope in (None, "") else _ident(scope, f"exclude[{i}].scope_id"),
+                            "reason": _text(e.get("reason"))})
+        cap_overrides = []
+        for i, c in enumerate(_entries(raw.get("cap_overrides"), "cap_overrides")):
+            c = _mapping(c, f"cap_overrides[{i}]")
+            if c.get("cap_usd") is None:
+                raise ValueError(f"cap_overrides[{i}] needs cap_usd")
+            cap_overrides.append({"ad_id": _ident(c.get("ad_id"), f"cap_overrides[{i}].ad_id"),
+                                  "scope_id": _ident(c.get("scope_id"), f"cap_overrides[{i}].scope_id"),
+                                  "cap_usd": _number(c["cap_usd"], f"cap_overrides[{i}].cap_usd"), "reason": _text(c.get("reason"))})
         return cls(
-            unit_values={str(k): float(v) for k, v in (raw.get("unit_values") or {}).items()},
-            subtract_incentive=bool(raw.get("subtract_incentive", True)),
-            min_confirmed_outcomes=(int(raw["min_confirmed_outcomes"]) if raw.get("min_confirmed_outcomes") is not None else None),
-            shared_caps=[{"ad_ids": [str(a) for a in c.get("ad_ids", [])], "cap_usd": float(c["cap_usd"]),
-                          "reason": str(c.get("reason", ""))} for c in (raw.get("shared_caps") or [])],
-            exclude=[{"ad_id": str(e["ad_id"]), "scope_id": e.get("scope_id"), "reason": str(e.get("reason", ""))}
-                     for e in (raw.get("exclude") or [])],
-            cap_overrides=[{"ad_id": str(c["ad_id"]), "scope_id": str(c["scope_id"]), "cap_usd": float(c["cap_usd"]),
-                            "reason": str(c.get("reason", ""))} for c in (raw.get("cap_overrides") or [])],
-            report_overrides={str(k): str(v) for k, v in (raw.get("report_overrides") or {}).items()},
+            unit_values=unit_values,
+            subtract_incentive=_flag(raw.get("subtract_incentive"), "subtract_incentive", True),
+            min_confirmed_outcomes=None if minimum in (None, "") else int(_number(minimum, "min_confirmed_outcomes")),
+            shared_caps=shared_caps,
+            exclude=exclude,
+            cap_overrides=cap_overrides,
+            report_overrides={_ident(k, "report_overrides key"): _ident(v, f"report_overrides[{k!r}]")
+                              for k, v in _mapping(raw.get("report_overrides"), "report_overrides").items()},
         )
 
     def to_dict(self) -> dict:
