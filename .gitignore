@@ -24,3 +24,5 @@ __pycache__/
 /code/traces-cases/
 /code/traces/
 /.claude/worktrees/
+/code/evaluation/evaluation.md
+/code/evaluation/usage_report.md
