@@ -320,26 +320,71 @@ DIM_WORDS = {
     "scope": re.compile(r"\b(?:scope|audience|market|region|city|geo\w*|placement)s?\b", re.I),
     "dates": re.compile(r"\b(?:date|day|week|timing|period|window)s?\b", re.I),
 }
-SINGLE_CREDIT = re.compile(r"\b(?:single|isolat\w+|drove|driven by|because of|credit(?:ed|s)? (?:to|the)|caused|due to the|"
-                           r"attributable to|thanks to)\b", re.I)
+# A causal claim. The element it credits is named before a forward verb ("the CTA drove the lift"), after a backward
+# phrase ("driven by the CTA"), or anywhere in the clause of "isolated"; "a single change" names the claim itself.
+CREDIT_FORWARD = re.compile(r"\b(?:drove|drives|caused|causes)\b", re.I)
+CREDIT_BACKWARD = re.compile(r"\b(?:driven by|because of|credit(?:ed|s)? (?:to|the)|due to the|attributable to|thanks to)\b", re.I)
+CREDIT_ISOLATED = re.compile(r"\bisolat\w+", re.I)
+CREDIT_SINGLE = re.compile(r"\bsingle (?:\w+ )?(?:element|change|variable|factor|difference|edit|lever|cause)\b", re.I)
 # A sentence that denies the credit ("cannot be credited to a single element", "the test did not isolate the CTA").
 NO_CREDIT = re.compile(r"\b(?:not|no|cannot|never|without|neither|nor|rather than|confound\w*|unclear|impossible)\b|n't\b", re.I)
+# A credit still to be tested ("a follow-up test to isolate the CTA", "would show whether the CTA drove it").
+FUTURE_CREDIT = re.compile(r"\b(?:to|would|could|will|can|should|must|might|may)\s+(?:be\s+|\w+ly\s+)?$|\b(?:whether|if)\b", re.I)
+# Several elements credited together ("the combined changes drove", "the opening line plus the CTA change drove").
+COMBINED = re.compile(r"\b(?:combin\w*|both|together|joint\w*|plus|along with|as well as|multiple|several|package|bundle)\b", re.I)
+# Quoted copy ("the 'Claim your kit' CTA") is the element's content, not the name of another element.
+QUOTED_TEXT = re.compile(r"\"[^\"]*\"|“[^”]*”|‘[^’]*’|(?<![\w'])'[^']+'(?![\w'])")
 CLAUSE_BREAK = re.compile(r"[;.]\s+|,\s+(?:while|whereas|but)\s+|\s+(?:while|whereas|but)\s+", re.I)
 LIMIT_WORDS = re.compile(r"limit|ceiling|floor|threshold|%|percent", re.I)
-MET = re.compile(r"\b(?:meets?|met|pass(?:es|ed)?|clears?|cleared|within|satisf(?:y|ies|ied))\b", re.I)
-MISSED = re.compile(r"\b(?:miss(?:es|ed)?|fail(?:s|ed)?|exceed(?:s|ed)?|breach(?:es|ed)?|violat(?:es|ed)|over the limit|above the limit)\b", re.I)
+MET = re.compile(r"\b(?:meets?|meeting|met|pass(?:es|ed|ing)?|clears?|cleared|within|satisf(?:y|ies|ied))\b", re.I)
+MISSED = re.compile(r"\b(?:miss(?:es|ed)?|fail(?:s|ed|ing)?|exceed(?:s|ed|ing)?|breach(?:es|ed)?|violat(?:es|ed)|over the limit|"
+                    r"above the limit)\b", re.I)
 # "n't" has no word boundary before it ("didn't"), so it sits outside the \b group.
 NEGATED_MET = re.compile(r"(?:\b(?:not|never|nor)|n't)\s+(?:\w+\s+)?(?:meet|pass|clear|satisfy|stay within)", re.I)
 NEGATED_MISSED = re.compile(r"(?:\b(?:not|never)|n't)\s+(?:\w+\s+)?(?:miss|fail|exceed|breach)", re.I)
 WINNER = re.compile(r"\b(?:won|wins|winner|winning|cheaper|lower cost|beat|beats|outperform(?:ed|s)?)\b", re.I)
 
 
+def _blank(text: str, pattern: re.Pattern) -> str:
+    """`text` with each match of `pattern` replaced by spaces, so positions still line up with `text`."""
+    return pattern.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def _credit_span(sentence: str, m: re.Match, kind: str) -> str:
+    """The words that name what a credit phrase credits: the clause before a forward verb, the clause after a
+    backward phrase, the whole clause around "isolated"."""
+    breaks = [b.end() for b in CLAUSE_BREAK.finditer(sentence) if b.end() <= m.start()]
+    start = breaks[-1] if breaks else 0
+    after = CLAUSE_BREAK.search(sentence, m.end())
+    end = after.start() if after else len(sentence)
+    if kind == "forward":
+        return sentence[start:m.start()]
+    if kind == "backward":
+        return sentence[m.end():end]
+    return sentence[start:end]
+
+
 def credits_one_element(text: str) -> bool:
-    """A sentence of `text` credits the result to one element, and does not deny that credit before it."""
+    """A sentence of `text` credits the result to one element: a causal phrase whose subject (or object) names exactly
+    one element (copy, CTA, media, scope or dates) and no combination of them, or that says "a single change". A
+    credit denied before it, or still to be tested ("a test to isolate the CTA"), is not a credit; nor is one given
+    to the treatment as a whole ("the edit drove 127% more outcomes"), since a test measures the arms as they ran."""
     for sentence in re.split(r"(?<=[.!?;])\s+", str(text or "")):
-        m = SINGLE_CREDIT.search(sentence)
-        if m and not NO_CREDIT.search(sentence[:m.start()]):
-            return True
+        hits = [(m, "single") for m in CREDIT_SINGLE.finditer(sentence)] + \
+               [(m, "forward") for m in CREDIT_FORWARD.finditer(sentence)] + \
+               [(m, "backward") for m in CREDIT_BACKWARD.finditer(sentence)] + \
+               [(m, "isolated") for m in CREDIT_ISOLATED.finditer(sentence)]
+        for m, kind in hits:
+            before = sentence[:m.start()]
+            if NO_CREDIT.search(before) or FUTURE_CREDIT.search(before):
+                continue
+            if kind == "single":
+                return True
+            span = _blank(_credit_span(sentence, m, kind), QUOTED_TEXT)
+            if COMBINED.search(span):
+                continue
+            if sum(1 for pattern in DIM_WORDS.values() if pattern.search(span)) == 1:
+                return True
     return False
 
 
@@ -394,6 +439,32 @@ def _arm_refs(rec: dict, clause: str) -> list[dict]:
         if any(re.search(rf"(?<![\w-]){re.escape(n)}(?!\w)", clause) for n in names):
             found.append(arm)
     return found
+
+
+def _limit_text(req: Request, clause: str) -> str:
+    """`clause` as read for a claim about the secondary limit, positions kept: record IDs are blanked ("ad-limit_844"
+    names a creative clearance, not the secondary limit), and so is a miss word that labels the secondary metric
+    rather than judging it ("5.56% failed delivery rate" for failed_guide_delivery_rate, "6.84% failed deliveries")."""
+    text = _blank(clause, RECORD_ID)
+    stems = [w[:5] for w in str(req.secondary_metric or "").lower().split("_") if len(w) >= 3]
+
+    def label(m: re.Match) -> str:
+        following = re.match(r"[\s-]+([a-z]+)", text[m.end():].lower())
+        return " " * len(m.group(0)) if following and any(following.group(1).startswith(s) for s in stems) else m.group(0)
+
+    return MISSED.sub(label, text)
+
+
+def _limit_subject(rec: dict, clause: str, text: str) -> dict | None:
+    """The arm a clause's verdict on the limit is about: the one arm named before the first verdict word (its
+    subject), or, in the passive, the one named after "by". An arm named only after the verdict is its object
+    ("is not fundable due to the secondary limit miss, so fund only arm_01" says nothing about arm_01's rate)."""
+    starts = [m.start() for p in (MET, MISSED, NEGATED_MET, NEGATED_MISSED) for m in p.finditer(text)]
+    if not starts:
+        return None
+    first = min(starts)
+    named = _arm_refs(rec, clause[:first]) or _arm_refs(rec, " ".join(re.findall(r"\bby\s+([\w-]+)", clause[first:])))
+    return named[0] if len(named) == 1 else None
 
 
 def _best_arm(req: Request, rec: dict, cheaper: bool) -> dict | None:
@@ -461,17 +532,20 @@ def check_analyzed(store: Store, req: Request, entry: dict, rec: dict, creative:
                     "cites a played segment to show what changed")
     # Claims about the limit and the winner, clause by clause.
     for clause in CLAUSE_BREAK.split(finding):
+        text = _limit_text(req, clause)
+        subject = _limit_subject(rec, clause, text)
+        if subject is not None and subject["meets_limit"] is not None and LIMIT_WORDS.search(text):
+            says_met = bool(NEGATED_MISSED.search(text)) or (MET.search(text) and not NEGATED_MET.search(text))
+            says_missed = bool(NEGATED_MET.search(text)) or (MISSED.search(text) and not NEGATED_MISSED.search(text))
+            arm_id, rate = subject["arm_id"], subject["secondary_value_pct"]
+            if says_missed and not says_met and subject["meets_limit"]:
+                rs.warn(f"{cid} finding says {arm_id} missed the limit, but its recorded rate {rate}% meets it")
+            elif says_met and not says_missed and not subject["meets_limit"]:
+                rs.warn(f"{cid} finding says {arm_id} met the limit, but its recorded rate {rate}% misses it")
         arms = _arm_refs(rec, clause)
         if len(arms) != 1:
             continue
         arm = arms[0]
-        if arm["meets_limit"] is not None and LIMIT_WORDS.search(clause):
-            says_met = bool(NEGATED_MISSED.search(clause)) or (MET.search(clause) and not NEGATED_MET.search(clause))
-            says_missed = bool(NEGATED_MET.search(clause)) or (MISSED.search(clause) and not NEGATED_MISSED.search(clause))
-            if says_missed and not says_met and arm["meets_limit"]:
-                rs.warn(f"{cid} finding says {arm['arm_id']} missed the limit, but its recorded rate {arm['secondary_value_pct']}% meets it")
-            elif says_met and not says_missed and not arm["meets_limit"]:
-                rs.warn(f"{cid} finding says {arm['arm_id']} met the limit, but its recorded rate {arm['secondary_value_pct']}% misses it")
         win = WINNER.search(clause)
         if win:
             pending = [a["arm_id"] for a in rec["arms"] if a["outcome_status"] != "confirmed"]
@@ -601,8 +675,61 @@ def video_duration(store: Store, ad_id: str) -> tuple[bool, float | None]:
 
 
 def _norm_quote(text: str) -> str:
-    text = str(text or "").replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    # A line break written as an escape ("exercise.\nTry the ...") is the break in the ad's copy.
+    text = str(text or "").replace("\\n", " ").replace("\\t", " ")
+    text = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
     return " ".join(text.split()).strip().strip("\"'").strip().rstrip(".,!?;:…").strip().lower()
+
+
+def _named_ads(text: str, ads) -> list[str]:
+    return sorted((a for a in ads if re.search(rf"(?<![\w-]){re.escape(a)}(?!\w)", text)), key=_id_key)
+
+
+def referenced_ads(store: Store, req: Request, rec: dict) -> list[str]:
+    """The ads of the campaign a creative recommendation's reference draws on: the ones it names, then its source
+    when that is an ad ("Close-up image in ad_119 ...", source ad_119)."""
+    campaign_ads = {a["ad_id"] for a in store.ads_by_campaign.get(req.campaign_id, [])}
+    source = str(rec.get("source_id") or "")
+    return list(dict.fromkeys(_named_ads(_text(rec.get("reference")), campaign_ads) + ([source] if source in campaign_ads else [])))
+
+
+def played_segments(store: Store, req: Request, pack: dict, ad: str) -> list[tuple[float, float]]:
+    """(start, end) in seconds of the played segments of `ad`'s deliveries in the case, reported by the cutoff."""
+    deliveries = {d["delivery_id"] for d in store.case_deliveries(req.case_id) if d["ad_id"] == ad}
+    deliveries |= {d for d in pack_ids(store, pack) if d in store.deliveries and store.deliveries[d]["ad_id"] == ad}
+    return [(g["segment_start_ms"] / 1000, g["segment_end_ms"] / 1000) for d in deliveries
+            for g in store.segments_by_delivery.get(d, []) if g["reported_on"] <= req.as_of]
+
+
+def segment_bounds_only(reference: str, played: list[tuple[float, float]]) -> bool:
+    """The reference is nothing but clock ranges, each starting and ending on a bound of a played segment: it is read
+    from the segment records ("00:01.247–00:02.768" for video-segment_508), not from the frames."""
+    ranges = list(CLOCK_RANGE.finditer(reference))
+    if not ranges or re.search(r"\w", _blank(reference, CLOCK_RANGE)):
+        return False
+    bounds = {b for segment in played for b in segment}
+    return all(any(abs(_seconds(x) - b) <= 0.01 for b in bounds) for m in ranges for x in (m.group(1), m.group(2) or m.group(1)))
+
+
+VISUAL = re.compile(r"\d{1,2}:\d{2}|frame|shot|scene|image|still|visual|video", re.I)
+
+
+def check_visual(store: Store, req: Request, pack: dict, rec: dict, inspected: set[str], ev: Stage) -> None:
+    """A recommendation that describes how a creative looks needs an inspect_creative call on that creative: the ads
+    its reference names or cites as the source (a peer's close-up, a peer's image headline), or else the recommended
+    ad itself. A reference made only of the bounds of the ad's played segments needs no inspection."""
+    ad = rec.get("ad_variant_id")
+    if not (isinstance(ad, str) and ad in store.ads):
+        return
+    reference = _text(rec.get("reference"))
+    if not VISUAL.search(f"{_text(rec.get('element'))} {reference}"):
+        return
+    if segment_bounds_only(reference, played_segments(store, req, pack, ad)):
+        return
+    for a in referenced_ads(store, req, rec) or [ad]:
+        if (store.ads.get(a) or {}).get("media_path") and a not in inspected:
+            of = "" if a == ad else f" of {a}"
+            ev.warn(f"creative recommendation for {ad} cites a visual detail{of} but the trace shows no inspect_creative call for it")
 
 
 def _inspect_windows(steps: list[dict], ad_id: str) -> list[tuple[float, float]]:
@@ -646,40 +773,49 @@ def check_creative(store: Store, req: Request, pack: dict, rec: dict, steps: lis
     if subject is None and str(source or "").startswith("video-segment_"):
         seg = next((g for rows in store.segments_by_delivery.values() for g in rows if g["segment_report_id"] == source), None)
         subject = store.deliveries[seg["delivery_id"]]["ad_id"] if seg and seg["delivery_id"] in store.deliveries else None
+    # Other ads the reference draws on: the ones it names, and its source when that is an ad.
+    peers = [a for a in referenced_ads(store, req, rec) if a != subject]
     ranges = []
     for m in CLOCK_RANGE.finditer(reference):
         start = _seconds(m.group(1))
         end = _seconds(m.group(2)) if m.group(2) else start
         ranges.append((m.group(0), start, end))
+    # A timestamp points into the recommended ad's video; when that ad has no video, it can only point into the one
+    # video the reference draws on ("00:03.001 frame from ad_29 video" for an image ad).
+    clocked = subject
+    if ranges and subject is not None and not video_duration(store, subject)[0]:
+        videos = [a for a in peers if video_duration(store, a)[0]]
+        clocked = videos[0] if len(videos) == 1 else subject
     for text, start, end in ranges:
         if start > end:
             ev.fail(f"creative reference {text!r} starts after it ends")
             continue
-        if subject is None:
+        if clocked is None:
             continue
-        has_video, duration = video_duration(store, subject)
+        has_video, duration = video_duration(store, clocked)
         if not has_video:
-            ev.warn(f"creative reference {text!r} gives a timestamp, but {subject} has no video")
+            ev.warn(f"creative reference {text!r} gives a timestamp, but {clocked} has no video")
             continue
         if duration is not None and end > duration + 0.05:
-            ev.fail(f"creative reference {text!r} runs past the end of {subject}'s video ({duration:.2f}s)")
+            ev.fail(f"creative reference {text!r} runs past the end of {clocked}'s video ({duration:.2f}s)")
             continue
-        if agent_trace and subject in inspected:
-            windows = _inspect_windows(steps, subject)
+        if agent_trace and clocked in inspected:
+            windows = _inspect_windows(steps, clocked)
             if windows and not any(start <= hi and end >= lo for lo, hi in windows):
-                ev.warn(f"creative reference {text!r} for {subject} lies outside every window the trace inspected")
+                ev.warn(f"creative reference {text!r} for {clocked} lies outside every window the trace inspected")
         if PLAYED_ASK.search(req.question):
-            deliveries = {d["delivery_id"] for d in store.case_deliveries(req.case_id) if d["ad_id"] == subject}
-            deliveries |= {d for d in pack_ids(store, pack) if d in store.deliveries and store.deliveries[d]["ad_id"] == subject}
-            played = [(g["segment_start_ms"] / 1000, g["segment_end_ms"] / 1000) for d in deliveries
-                      for g in store.segments_by_delivery.get(d, []) if g["reported_on"] <= req.as_of]
+            played = played_segments(store, req, pack, clocked)
             if played and not any(start <= hi and end >= lo for lo, hi in played):
-                ev.warn(f"the question asks about what played, but {text!r} lies outside every played segment of {subject}")
+                ev.warn(f"the question asks about what played, but {text!r} lies outside every played segment of {clocked}")
     # Copy the reference quotes must be the ad's own copy or CTA.
     quotes = [q for q in QUOTED.findall(reference)]
     line = COPY_LINE.search(reference)
     if line:
         quotes.append(line.group(1))
+    first = {}
+    for q in quotes:                        # one check per line quoted ("Copy line: \"X\"" quotes X twice)
+        first.setdefault(_norm_quote(q), q)
+    quotes = list(first.values())
     if quotes and subject in store.ads:
         own = _norm_quote(f"{store.ads[subject]['ad_copy'] or ''} {store.ads[subject]['cta'] or ''}")
         context = _norm_quote(" ".join([req.question, (pack.get("brief") or {}).get("text") or ""]))
@@ -690,9 +826,10 @@ def check_creative(store: Store, req: Request, pack: dict, rec: dict, steps: lis
                 continue
             owners = sorted((a for a, text in others.items() if nq in text), key=_id_key)
             if owners:
-                # A reference that names an ad carrying the line is contrasting the two ("'Open the exercise'
-                # (ad_135) vs 'Sign Up' (ad_138)"), not misattributing the line.
-                if not any(re.search(rf"(?<![\w-]){re.escape(a)}(?!\w)", reference) for a in owners):
+                # A reference that names an ad carrying the line, or cites it as the source, is drawing on that ad
+                # ("'Open the exercise' (ad_135) vs 'Sign Up' (ad_138)"; "Copy line: 'Scheduling checklist'" with
+                # source ad_61), not misattributing the line.
+                if not set(owners) & set(peers):
                     ev.warn(f"creative reference quotes {_short(q, 80)!r}, which is {' and '.join(owners[:3])}'s copy, not {subject}'s")
             elif line or (COPY_MARKER.search(reference) and subject not in inspected):
                 ev.fail(f"creative reference quotes {_short(q, 80)!r} as copy, but it is not in {subject}'s copy or CTA")
@@ -700,7 +837,9 @@ def check_creative(store: Store, req: Request, pack: dict, rec: dict, steps: lis
                 # The trace inspected the creative, so the quote may be on-screen text the catalog does not carry.
                 ev.warn(f"creative reference quotes {_short(q, 80)!r} as copy, but it is not in {subject}'s copy or CTA (on-screen "
                         "text the trace inspected?)")
-            elif subject not in inspected:
+            elif not ({subject, *peers} & inspected):
+                # Not marked as copy: on-screen text of a creative the trace inspected (the recommended ad, or the one
+                # the reference draws on: "'You're glowing' in ad_44 image") needs no catalog line.
                 ev.warn(f"creative reference quotes {_short(q, 80)!r}, which is not in {subject}'s copy or CTA, and the trace does "
                         "not inspect the creative")
     # Quotes in the reason should come from the records too (REVIEW: a reason may paraphrase).
@@ -728,9 +867,39 @@ METRIC_WORDS = (
 )
 
 
+# "For each, project whole qualifying outcomes by multiplying its reservation price by historical outcomes per
+# historical ad dollar and rounding down ... then subtract the reservation price from total contribution."
+PROJECTION_RULE = re.compile(r"\bproject\w*\b[^.]*\bround(?:ing|ed)? down\b", re.I)
+
+
+def projected_values(req: Request, pack: dict) -> set[float]:
+    """The figures a question's projection rule defines, for each cell at each price it could be booked for (its
+    cap, its block price, the full budget): the whole outcomes projected, floor(price * outcomes / spend), and, for
+    net value, the net contribution per outcome the engine's net value implies ((net value + spend) / outcomes),
+    the projected total contribution and the projected net value (total contribution less the price). These are
+    the reservation's net value the question asks for, not the cell's historical net value."""
+    if not PROJECTION_RULE.search(req.question):
+        return set()
+    out: set[float] = set()
+    for c in pack["cells"]:
+        n, spend, p = c["qualifying_outcomes"], c["spend_usd"], c["primary"]["value"]
+        if not n or not spend:
+            continue
+        per_outcome = (p + spend) / n if req.objective == "net_value" and p is not None else None
+        if per_outcome is not None:
+            out.add(per_outcome)
+        for price in {x for x in (c["cap_usd"], c.get("block_usd"), req.budget_usd) if x is not None and math.isfinite(x) and x > 0}:
+            projected = math.floor(price * n / spend + 1e-9)
+            out.add(float(projected))
+            if per_outcome is not None:
+                out |= {projected * per_outcome, projected * per_outcome - price}
+    return out
+
+
 def _record_values(store: Store, req: Request, pack: dict, allocations: list[dict], unallocated: float, cited: set[str]) -> set[float]:
     """Numbers a plan may state from the records: the request's own figures, every cell's spend, counts, metric values,
-    efficiency, caps and limits, delivery and segment counts, comparison figures, the booking and the test prices."""
+    efficiency, caps and limits, delivery and segment counts, comparison figures, the projections a question's rule
+    defines, the booking and the test prices."""
     values: set[float] = set(numbers_in(req.question))
     values |= {v for v in (req.budget_usd, req.outcome_value_usd, req.incentive_cost_usd, req.secondary_limit_pct) if v is not None}
     for c in pack["cells"]:
@@ -763,6 +932,7 @@ def _record_values(store: Store, req: Request, pack: dict, allocations: list[dic
                                    arm["secondary_numerator"], arm["secondary_denominator"], arm["secondary_value_pct"]) if v is not None}
             for row in arm["deliveries"]:
                 values |= {v for v in row.values() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    values |= projected_values(req, pack)
     amounts = [a["allocation_usd"] for a in allocations]
     values |= set(amounts) | {sum(amounts), unallocated, req.budget_usd - unallocated}
     for option in ((pack.get("test_terms") or {}).get("options") or []):
@@ -777,6 +947,9 @@ def _record_values(store: Store, req: Request, pack: dict, allocations: list[dic
 
 
 HYPOTHETICAL = re.compile(r"\b(?:if|would|could|were|might|scenario|sensitivity|suppose|assum\w+)\b", re.I)
+# A number written as a percentage or a multiple ("increased outcomes by 127%", "2.2x more") is a relative change,
+# never a cost per outcome, a net value or a value per dollar.
+RELATIVE = re.compile(r"\s*(?:%|percent\b|x\b|×|times\b|-fold\b)", re.I)
 # A sentence that labels its figure as gross (before the incentive) is not claiming the engine's net figure.
 GROSS = re.compile(r"\bgross\b|\bbefore (?:the )?(?:per-\w+ )?incentives?\b", re.I)
 
@@ -928,7 +1101,8 @@ def check_numbers(req: Request, pack: dict, texts: list[tuple[str, str]], allowe
             sentence_end = min([i for i in (text.find(". ", end), text.find("; ", end)) if i >= 0] or [len(text)])
             metric = _nearest_metric(text[max(sentence_start, start - 60):start])
             if metric is not None and (HYPOTHETICAL.search(text[sentence_start:sentence_end])
-                                       or GROSS.search(text[sentence_start:sentence_end])):
+                                       or GROSS.search(text[sentence_start:sentence_end])
+                                       or RELATIVE.match(text, end)):
                 metric = None
             if matches and metric is not None:
                 engine = _engine_values(req, pack, metric)
@@ -1073,11 +1247,8 @@ def _evaluate(store: Store, req: Request, row: dict | None, trace: dict | None, 
     inspected = {str((s.get("input") or {}).get("ad_id")) for s in steps
                  if s.get("type") == "tool" and s.get("tool") == "inspect_creative" and not s.get("is_error")}
     for c in creative:
-        ad = c.get("ad_variant_id")
-        has_media = bool(isinstance(ad, str) and ad in store.ads and store.ads[ad]["media_path"])
-        visual = bool(re.search(r"\d{1,2}:\d{2}|frame|shot|scene|image|still|visual|video", f"{_text(c.get('element'))} {_text(c.get('reference'))}", re.I))
-        if has_media and visual and trace is not None and ad not in inspected:
-            ev.warn(f"creative recommendation for {ad} cites a visual detail but the trace shows no inspect_creative call for it")
+        if trace is not None:
+            check_visual(store, req, pack, c, inspected, ev)
         check_creative(store, req, pack, c, steps, agent_trace, inspected, ev)
     # Record IDs written in the text must be citable for the case (another case's record, or one reported after the
     # cutoff, is a leak).

@@ -403,6 +403,154 @@ def test_requested_deliverables_are_reviewed(store):
     assert "the request prices a test, but no proposed comparison estimates its cost" in reasons(evaluate(store, "case_433"))
 
 
+# ---- wording the full run misread (each case below was a false REVIEW in the 500-case run) ----------------------
+
+
+def say_finding(comparison_id: str, finding: str):
+    return edit_json("comparisons_json", lambda cs: [{**c, "finding": finding} if c.get("comparison_id") == comparison_id else c
+                                                     for c in cs])
+
+
+def recommend(**fields):
+    return edit_json("creative_recommendations_json", lambda _: [{"proposed_change": "Change it.", **fields}])
+
+
+def inspect_step(ad_id: str) -> dict:
+    return {"type": "tool", "tool": "inspect_creative", "input": {"ad_id": ad_id}, "is_error": False, "result": {"frames": [0.5, 3.0]}}
+
+
+def test_limit_words_in_record_ids_and_the_metric_name_are_not_limit_verdicts(store):
+    # case_241 (failed_guide_delivery_rate, both arms within 8%): "failed delivery rate" names the metric, and
+    # ad-limit_880 is a creative clearance, not the secondary limit.
+    finding = ("arm_01 (ad_211, general edition): 68 confirmed outcomes, $8.21 cost per outcome, 5.56% failed delivery rate (20/360). "
+               "arm_02 (ad_210): 92 confirmed outcomes, $6.07 cost per outcome, 5.88% failed delivery rate (17/289), meeting the "
+               "<=8% limit. ad_210 fails the creative clearance (ad-limit_880) and cannot be funded.")
+    assert "finding says" not in reasons(evaluate(store, "case_241", edit=say_finding("ab-test_241", finding)))
+    # The same metric name next to a real verdict is still read.
+    wrong = "arm_02 (ad_210) at 5.88% failed delivery rate exceeds the 8% limit."
+    assert "ab-test_241 finding says arm_02 missed the limit, but its recorded rate 5.88% meets it" in \
+        reasons(evaluate(store, "case_241", edit=say_finding("ab-test_241", wrong)))
+    passive = "The 8% limit was missed by arm_01 (ad_211)."
+    assert "finding says arm_01 missed the limit" in reasons(evaluate(store, "case_241", edit=say_finding("ab-test_241", passive)))
+
+
+def test_a_limit_verdict_belongs_to_the_arm_named_before_it(store):
+    # case_643: arm_02 is the one not fundable; arm_01 is only the object of "fund only arm_01".
+    finding = ("arm_01 (ad_107): 14 confirmed outcomes, secondary 1/101=0.99% meets <=2% limit. arm_02 has lower cost per outcome "
+               "but is not fundable due to secondary limit miss, changing today's booking to fund only arm_01.")
+    assert "finding says" not in reasons(evaluate(store, "case_643", edit=say_finding("ab-test_643", finding)))
+    wrong = "arm_01 (ad_107) missed the 2% limit at 0.99%."
+    assert "ab-test_643 finding says arm_01 missed the limit, but its recorded rate 0.99% meets it" in \
+        reasons(evaluate(store, "case_643", edit=say_finding("ab-test_643", wrong)))
+
+
+@pytest.mark.parametrize("text", [
+    "The edit drove 127% more outcomes at 56% lower cost.",                                                  # case_134
+    "Arm 02's direct opening line and 'See Details' CTA drove 117% more outcomes at 54% lower cost.",        # case_184
+    "Treatment's 117% higher outcomes and 54% lower cost show combined creative changes drove improvement.",  # case_244
+    "The treatment's opening line, plus the CTA change from 'Learn More' to 'See Details', drove 2.2x more outcomes.",  # case_393
+    "Follow-up test to isolate CTA effect from ab-test_536 which changed both video and CTA",                # case_536
+])
+def test_crediting_the_treatment_or_several_elements_is_not_a_single_element_credit(text):
+    assert not evaluator.credits_one_element(text)
+
+
+@pytest.mark.parametrize("text", [
+    "The CTA drove the lift.",
+    "The CTA drove the lift, while the copy change had no effect.",
+    "The lift was driven by the new opening line.",
+    "The test isolated the CTA effect.",
+    "A single change drove the result.",
+])
+def test_crediting_one_element_is_still_a_single_element_credit(text):
+    assert evaluator.credits_one_element(text)
+
+
+def test_a_relative_change_is_not_a_metric_value(store):
+    # case_166: "increased outcomes by 127%" sits after 'cost per outcome' but is a percentage change.
+    steps = [calc("(225 - 99) / 99 * 100", (225 - 99) / 99 * 100)]
+    finding = "This edit reduced cost per outcome by 56% and increased outcomes by 127%."
+    assert "next to 'cost per outcome'" not in reasons(evaluate(store, "case_166", edit=say_finding("ab-test_166", finding), steps=steps))
+    dollars = "The edit's cost per outcome is $127."
+    assert "states 127 next to 'cost per outcome'" in reasons(evaluate(store, "case_166", edit=say_finding("ab-test_166", dollars),
+                                                                       steps=steps))
+
+
+def test_the_reservation_projection_the_question_prescribes_is_a_record_value(store):
+    # case_59: project floor(price * outcomes / spend), times contribution less the incentive, less the price.
+    req = store.requests["case_59"]
+    values = evaluator.projected_values(req, evaluator.build_pack(store, req))
+    for v in (21, 8.65, 46.65, 28, 5.75, 26.0):
+        assert any(abs(v - x) < 0.005 for x in values), v
+    assert evaluator.projected_values(store.requests["case_71"], evaluator.build_pack(store, store.requests["case_71"])) == set()
+    projected = add_to_rationale("Projected 21 outcomes at $8.65 net contribution each yields $46.65 net value versus $26.00 for ad_102.")
+    result = evaluate(store, "case_59", edit=projected, steps=[calc("21 * (9.20 - 0.55) - 135", 46.65)])
+    assert "next to 'net value'" not in reasons(result) and not any("8.65" in n or "46.65" in n for n in result["notes"])
+    # Leaving out the incentive is not the prescribed figure: still reviewed.
+    gross = add_to_rationale("ad_101's projected net value is $58.20.")
+    assert "states 58.20 next to 'net value'" in reasons(evaluate(store, "case_59", edit=gross, steps=[calc("21 * 9.20 - 135", 58.2)]))
+
+
+def test_a_visual_detail_is_checked_on_the_creative_the_reference_describes(store):
+    # case_106: the close-up is ad_119's, and the trace inspected ad_119.
+    peer = recommend(ad_variant_id="ad_117", element="video insert", source_id="ad_119",
+                     reference="Close-up image in ad_119 showing earbud with crystal decoration being placed on ear")
+    assert "cites a visual detail" not in reasons(evaluate(store, "case_106", edit=peer, steps=[inspect_step("ad_119")]))
+    assert "creative recommendation for ad_117 cites a visual detail of ad_119 but the trace shows no inspect_creative call" in \
+        reasons(evaluate(store, "case_106", edit=peer))
+    # case_300 / case_359: a reference that names no ad describes its source.
+    source = recommend(ad_variant_id="ad_117", element="video opening", source_id="ad_122",
+                       reference="Image shows hand holding earbud close to lens with overlay text")
+    assert "cites a visual detail" not in reasons(evaluate(store, "case_359", edit=source, steps=[inspect_step("ad_122")]))
+    # case_88: the recommended ad's own look, never inspected.
+    own = recommend(ad_variant_id="ad_01", element="opening shot", source_id="ad_01", reference="00:00-00:03")
+    text = reasons(evaluate(store, "case_88", edit=own))
+    assert "creative recommendation for ad_01 cites a visual detail but the trace shows no inspect_creative call" in text
+    assert "creative reference '00:00-00:03' gives a timestamp, but ad_01 has no video" in text
+
+
+def test_a_reference_made_of_played_segment_bounds_needs_no_inspection(store):
+    # case_249: video-segment_508 played 1.247 s to 2.768 s of ad_192.
+    bounds = recommend(ad_variant_id="ad_192", element="opening shot", source_id="video-segment_508", reference="00:01.247–00:02.768")
+    assert "cites a visual detail" not in reasons(evaluate(store, "case_249", edit=bounds))
+    described = recommend(ad_variant_id="ad_192", element="opening shot", source_id="video-segment_508",
+                          reference="00:01.247–00:02.768 shows the barista handing over the cup")
+    assert "creative recommendation for ad_192 cites a visual detail" in reasons(evaluate(store, "case_249", edit=described))
+
+
+def test_a_timestamp_for_an_image_ad_points_into_the_video_the_reference_names(store):
+    # case_168: ad_28 is a still; the frame is ad_29's.
+    peer = recommend(ad_variant_id="ad_28", element="headline", source_id="ad_29", reference="00:03.001 frame from ad_29 video")
+    assert "has no video" not in reasons(evaluate(store, "case_168", edit=peer, steps=[inspect_step("ad_29")]))
+    alone = recommend(ad_variant_id="ad_28", element="headline", reference="00:03.001 frame")
+    assert "creative reference '00:03.001' gives a timestamp, but ad_28 has no video" in reasons(evaluate(store, "case_168", edit=alone))
+
+
+@needs_ffprobe
+def test_a_clock_on_a_video_ad_is_still_read_against_its_own_video(store):
+    # case_283: ad_41 has a 15 s video, so "10:01" is checked against it (FAIL); the on-screen quote and the look are
+    # ad_44's, which the trace inspected.
+    rec = recommend(ad_variant_id="ad_41", element="visual treatment of messaging", source_id="ad_44",
+                    reference="Glowing teal notification bubble in ad_44 image showing \"You're glowing\" at 10:01 AM")
+    result = evaluate(store, "case_283", edit=rec, steps=[inspect_step("ad_44")])
+    assert result["evidence"] == FAIL and "creative reference '10:01' runs past the end of ad_41's video" in reasons(result)
+    assert "cites a visual detail" not in reasons(result) and "You're glowing" not in reasons(result)
+
+
+def test_quoted_copy_of_the_source_ad_or_with_an_escaped_line_break_is_not_misattributed(store):
+    # case_263: the line is ad_61's (and ad_59's), and the recommendation cites ad_61 as its source.
+    borrowed = recommend(ad_variant_id="ad_58", element="copy", source_id="ad_61", reference='Copy line: "Scheduling checklist"')
+    assert "copy, not ad_58's" not in reasons(evaluate(store, "case_263", edit=borrowed))
+    unsourced = recommend(ad_variant_id="ad_58", element="copy", reference='Copy line: "Scheduling checklist"')
+    text = reasons(evaluate(store, "case_263", edit=unsourced))
+    assert text.count("which is ad_59 and ad_61's copy, not ad_58's") == 1
+    # case_541: the ad's copy breaks the line; the plan wrote the break as "\n".
+    assert evaluator._norm_quote("exercise.\\nTry the release-notes workflow") == "exercise. try the release-notes workflow"
+    escaped = recommend(ad_variant_id="ad_187", element="opening line", source_id="ab-test_541",
+                        reference='Copy: "Verify the assigned workflow result before finishing the exercise.\\nTry the release-notes workflow..."')
+    assert "copy or CTA" not in reasons(evaluate(store, "case_541", edit=escaped, steps=[inspect_step("ad_187")]))
+
+
 @pytest.mark.parametrize("case_id, expected", [("case_157", "tie broken by ID order only (ad_97@scope_1141 vs ad_98@scope_1141)"),
                                                ("case_639", "ADDRESS CHECK"),
                                                ("case_78", "CREATIVE CHECK REQUIRED: the signed handoff")])
