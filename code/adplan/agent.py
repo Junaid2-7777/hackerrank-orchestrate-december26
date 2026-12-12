@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import creative, offline
-from .backends import default_model, error_classes, make_backend, resolve_provider
+from .backends import default_effort, default_model, error_classes, make_backend, resolve_provider
 from .data import REPO_ROOT, Request, Store
 from .engine import Directives
 from .evidence import (BOOKING_RULES, TERMS_HEADING, TEST_TERMS_HEADING, build_pack, checklist, render_cells, render_pack,
@@ -47,7 +47,9 @@ def short_traceback(limit: int) -> str:
 class AgentConfig:
     provider: str = field(default_factory=resolve_provider)
     model: str = ""
-    effort: str = field(default_factory=lambda: os.environ.get("ADPLAN_EFFORT", "medium"))
+    # "" = ADPLAN_EFFORT, else the provider's default (backends.default_effort): medium on OpenAI and Anthropic,
+    # None (not sent) on Adaption. The trace records the effort actually requested.
+    effort: str | None = ""
     max_tokens: int = 16000
     max_turns: int = 10
     max_submit_attempts: int = 3
@@ -57,6 +59,8 @@ class AgentConfig:
     def __post_init__(self):
         if not self.model:
             self.model = default_model(self.provider)
+        if self.effort == "":
+            self.effort = default_effort(self.provider)
 
 
 DIRECTIVES_SCHEMA = {
@@ -212,6 +216,9 @@ class Usage:
         retries = int(getattr(usage, "rate_limit_retries", 0) or 0)
         if retries:
             row["rate_limit_retries"] = retries
+        reasoning = getattr(usage, "reasoning_tokens", 0)
+        if isinstance(reasoning, int) and not isinstance(reasoning, bool) and reasoning > 0:
+            row["reasoning_tokens"] = reasoning       # a share of output_tokens, not added to it
         with self._lock:
             total = self.by_model.setdefault(model, {})
             for k, v in row.items():

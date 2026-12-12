@@ -13,6 +13,18 @@ uv pip install --python .venv -r code/requirements.txt
 
 Credentials: copy `code/.env.example` to `.env` at the repo root and set `ADAPTION_API_KEY`. The default provider is Adaption Labs, called through its OpenAI-compatible Chat Completions endpoint. `ADPLAN_PROVIDER=openai` or `anthropic` switches provider with the matching key.
 
+### Running from code.zip
+
+The archive holds the contents of `code/` at its root. Unzip it into a folder named `code/` at the root of the challenge checkout, next to `dataset/`, then install and run from that root:
+
+```bash
+unzip code.zip -d code                           # PowerShell: Expand-Archive code.zip -DestinationPath code
+uv venv .venv && uv pip install --python .venv -r code/requirements.txt
+.venv/Scripts/python -X utf8 code/main.py        # on macOS or Linux: .venv/bin/python
+```
+
+The code finds the data at `dataset/` beside `code/`. If the dataset is elsewhere, set `ADPLAN_DATASET` to the folder that holds `marketing_requests.csv` and the `.sqlite` tables; without either, the run stops with a message naming the folder it looked in. `.env` is read from the folder that holds `code/`.
+
 ## Reproduce
 
 Run from the repo root. On Windows add `-X utf8` after `python`.
@@ -34,16 +46,20 @@ Other entry points:
 | `code/evaluation/main.py --samples` | Evaluates the sample run and compares it with `dataset/sample_output.csv`. |
 | `code/evaluation/main.py --judge` | Adds a model review of each plan's claims. |
 | `code/evaluation/sample_check.py [csv]` | Compares the engine, or a CSV, with the worked samples. |
+| `code/package.py --check-only` | Checks a finished run (`output.csv`, `code/traces/`, both reports) and lists what is missing. Writes nothing. |
+| `code/package.py [--smoke 3]` | Runs the same checks, stages `code/` into `submission-stage/` and writes `code.zip`; `--smoke N` then unzips it to a temporary folder and runs N cases offline from it. |
 | `python -m pytest code` | Tests. No API calls. |
 
-Settings (environment or `.env`): `ADPLAN_PROVIDER` (default `adaption`), `ADPLAN_MODEL` (default `qwen3.5-397b` on Adaption), `ADPLAN_JUDGE_MODEL`, `ADPLAN_VISION` (set `0` for a text-only model), `ADPLAN_BASE_URL`. All options are listed in `code/.env.example`.
+Settings (environment or `.env`): `ADPLAN_PROVIDER` (default `adaption`), `ADPLAN_MODEL` (default `qwen3.5-397b` on Adaption), `ADPLAN_JUDGE_MODEL`, `ADPLAN_VISION` (set `0` for a text-only model), `ADPLAN_BASE_URL`, `ADPLAN_EFFORT` (see below), `ADPLAN_DATASET`. All options are listed in `code/.env.example`.
+
+`code/package.py` builds the upload. It refuses to stage or zip unless `output.csv` has the exact header and one row per scored request, `code/traces/` has one `agent` or `agent_fallback` trace per scored request whose recorded row equals the CSV row, `evaluation.md` has one verdict per scored request, `usage_report.md` covers the same run with priced totals, and no staged file holds an API key from the environment or `.env`. It leaves out `traces-dev/`, `traces-cases/`, caches, compiled files, `.env` files other than `.env.example`, temporary files and other archives.
 
 ## How it works
 
 The work is split by what each side is good at. Code owns facts and arithmetic. The model owns reading and judgment.
 
 1. **Retrieve** (`adplan/data.py`, `adplan/evidence.py`). For each request the harness loads the campaign brief, the case's scopes, every delivery with its outcome, secondary, funnel and video-segment reports, ad limits, completed comparisons, the campaign's creatives and its peer ads. Any row with `reported_on` after `as_of` is dropped here, so it never reaches the model.
-2. **Compute** (`adplan/metrics.py`, `adplan/engine.py`). Per ad and scope: the latest signed outcome snapshot at the cutoff (dashboard and operational exports never replace it), the primary metric, the secondary rate against the limit, the limit in force (latest `effective_on` at the cutoff), and the resulting cap. A greedy pass books the best fundable cell first, up to its cap. Terms the request states in a fixed wording (the shared cap in force at the cutoff, per-ad contribution terms in the question or in a limit in force) are parsed by `adplan/terms.py` and applied here as well, so the baseline and the verifier enforce them whether or not the model repeats them.
+2. **Compute** (`adplan/metrics.py`, `adplan/engine.py`). Per ad and scope: the latest signed outcome snapshot at the cutoff (dashboard and operational exports never replace it), the primary metric, the secondary rate against the limit, the limit in force (latest `effective_on` at the cutoff), and the resulting cap. A greedy pass books the best fundable cell first, up to its cap; when at most one indivisible block may be bought, or the question offers fixed booking options, the best single block or option is booked exactly as priced instead. Terms the request states in a fixed wording (the shared cap in force at the cutoff, per-ad contribution terms in the question or in a limit in force) are parsed by `adplan/terms.py` and applied here as well, so the baseline and the verifier enforce them whether or not the model repeats them.
 3. **Decide** (`adplan/agent.py`, `adplan/prompts.py`, `adplan/backends.py`). One model loop per request reads the question and the evidence pack. The loop is provider-neutral: `backends.py` translates it to Chat Completions (Adaption, OpenAI) or the Anthropic Messages API. Its tools:
    - `inspect_creative`: copy, images, or video frames with timestamps from the original video, for a chosen playback window.
    - `recompute_plan`: re-runs step 2 with terms taken from the question (per-ad unit values, a minimum outcome count, a shared cap, an excluded creative, a snapshot override).
@@ -73,7 +89,10 @@ Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every
 
 ## Cost, speed and repeatability
 
-- Expect a few model calls per request (one to read and decide, more when it inspects creatives or recomputes). The system prompt and tool list are cached. Measured tokens and estimated cost are in `evaluation/usage_report.md` after a run.
+- Model: the runs so far used Adaption `qwen3.5-397b`, the default. Each trace records the provider, the configured model, the effort and the model that served every call (`served_by`), and `evaluation/usage_report.md` lists the models behind the submitted output.
+- Calls and time: on Adaption we observed about 2.4 model calls per request (one to read and decide, more when it inspects creatives or recomputes) and a median of about 150 s per request, so a full run of 500 requests at the default 4 workers takes several hours. Measured tokens and estimated cost are in `evaluation/usage_report.md` after a run.
+- Caching depends on the provider. On Anthropic the system prompt, tools and earlier turns are cached through cache breakpoints. Adaption's endpoint takes no caching parameter, and it reported cached tokens on one of the 89 calls we measured, so expect every Adaption call to pay for its full input. The usage report shows cached tokens as measured.
+- Reasoning effort: `ADPLAN_EFFORT` (for example `low` or `medium`) is sent as `reasoning_effort`. OpenAI and Anthropic get `medium` when it is unset. On Adaption it is opt-in and nothing is sent unless it is set; if the endpoint refuses the value, the run stops instead of continuing without it. A setting changes the model's output and cost, so try it on `--samples` (and `sample_check.py`) before a full run and keep it for the whole run: `--resume` treats traces made with another effort as a different run. Reasoning tokens are recorded per call when the endpoint reports them.
 - Arithmetic, caps and the verifier are deterministic. Model wording, creative observations and test designs vary between runs. Allocations can vary only where the question states a rule the baseline does not cover, and the verifier bounds them either way.
 - The planning model must accept tool calls and image input. On a text-only model set `ADPLAN_VISION=0`; creative advice then rests on copy alone.
 - If the API fails for one case after retries, that case books the deterministic baseline and its trace and verdict say so. A bad key or unknown model stops the run.

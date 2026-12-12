@@ -33,7 +33,7 @@ CODE_DIR = EVAL_DIR.parent
 sys.path.insert(0, str(CODE_DIR))
 
 from adplan import creative as creative_mod  # noqa: E402
-from adplan.data import REPO_ROOT, Request, Store, _id_key  # noqa: E402
+from adplan.data import REPO_ROOT, DatasetError, Request, Store, _id_key  # noqa: E402
 from adplan.engine import Directives, block_projection, historical_cost_per_outcome  # noqa: E402
 from adplan.evidence import build_pack, decision_metrics, money, render_pack  # noqa: E402
 from adplan.metrics import clean  # noqa: E402
@@ -1143,9 +1143,10 @@ JUDGE_TOOL = {
 
 def judge_cases(store: Store, cases: list[Request], rows: dict[str, dict], workers: int) -> tuple[dict[str, dict], dict]:
     from concurrent.futures import ThreadPoolExecutor
-    from adplan.backends import default_model, error_classes, make_backend, resolve_provider
+    from adplan.backends import default_effort, default_model, error_classes, make_backend, resolve_provider
     provider = resolve_provider()
     model = default_model(provider, judge=True)
+    effort = default_effort(provider)          # medium on OpenAI and Anthropic; on Adaption only with ADPLAN_EFFORT
     backend = make_backend(provider)
     fatal_errors, soft_errors = error_classes()
     usage = new_usage()
@@ -1167,7 +1168,7 @@ def judge_cases(store: Store, cases: list[Request], rows: dict[str, dict], worke
                    f"# Evidence\n{render_pack(build_pack(store, req))}\n\n# Plan\n{json.dumps(plan, ensure_ascii=False, indent=1)}")
         try:
             resp = backend.create(system=JUDGE_SYSTEM, tools=[JUDGE_TOOL], messages=[{"role": "user", "content": content}],
-                                  model=model, max_tokens=4000, effort="medium")
+                                  model=model, max_tokens=4000, effort=effort)
         except fatal_errors + soft_errors as exc:
             return req.case_id, {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}, None
         review = next((b.input for b in resp.content if b.type == "tool_use" and b.name == "record_review"), None)
@@ -1418,7 +1419,11 @@ def main(argv: list[str]) -> int:
     except ImportError:
         pass
 
-    store = Store()
+    try:
+        store = Store()
+    except DatasetError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     cases = store.samples if args.samples else store.scored
     output = args.output or (REPO_ROOT / ("output.samples.csv" if args.samples else "output.csv"))
     traces_dir = args.traces or (CODE_DIR / ("traces-dev" if args.samples else "traces"))

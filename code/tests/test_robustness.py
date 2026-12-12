@@ -367,6 +367,82 @@ def test_an_unsupported_token_parameter_is_renamed_once():
     assert client.sent == [["max_tokens"], ["max_completion_tokens"]] and backend._max_param == "max_completion_tokens"
 
 
+def test_reasoning_effort_is_opt_in_on_adaption(monkeypatch):
+    monkeypatch.delenv("ADPLAN_EFFORT", raising=False)
+    assert backends.default_effort("adaption") is None
+    assert backends.default_effort("openai") == backends.default_effort("anthropic") == "medium"
+    assert AgentConfig(provider="adaption", model="m").effort is None
+    assert AgentConfig(provider="anthropic", model="m").effort == "medium"
+    monkeypatch.setenv("ADPLAN_EFFORT", "Low")
+    assert backends.default_effort("adaption") == backends.default_effort("anthropic") == "low"
+    config = AgentConfig(provider="adaption", model="m")
+    assert config.effort == "low"
+    assert AgentConfig(provider="adaption", model="m", effort=None).effort is None
+
+
+@pytest.mark.parametrize("effort, sent", [(None, None), ("low", "low")])
+def test_adaption_sends_reasoning_effort_only_when_one_is_given(effort, sent):
+    client = FakeChatClient([("done", [])])
+    backend = OpenAICompatBackend("adaption", client=client)
+    backend.create(system="s", tools=[], messages=[{"role": "user", "content": "hi"}], model="m", max_tokens=10, effort=effort)
+    assert client.requests[0].get("reasoning_effort") == sent
+
+
+def test_the_run_records_the_effort_it_requests(store, monkeypatch):
+    monkeypatch.delenv("ADPLAN_EFFORT", raising=False)
+    client = FakeChatClient([(None, [("submit_plan", json.dumps(good_plan(store)))])])
+    planner = Planner(store, AgentConfig(provider="adaption", model="qwen3.5-397b"), client=client)
+    trace = planner.run_case(store.requests["case_01"])
+    assert trace["effort"] is None and planner.run_identity()["effort"] is None
+    assert "reasoning_effort" not in client.requests[0]
+    monkeypatch.setenv("ADPLAN_EFFORT", "low")
+    client = FakeChatClient([(None, [("submit_plan", json.dumps(good_plan(store)))])])
+    trace = Planner(store, AgentConfig(provider="adaption", model="qwen3.5-397b"), client=client).run_case(store.requests["case_01"])
+    assert trace["effort"] == "low" and client.requests[0]["reasoning_effort"] == "low"
+    assert run_main.resume_status(trace, False, {**planner.run_identity(), "effort": None}) == "mismatch"
+
+
+class EffortRejectingClient(FakeChatClient):
+    def __init__(self, script):
+        super().__init__(script)
+        self.calls = 0
+
+    def _create(self, **kwargs):
+        self.calls += 1
+        if "reasoning_effort" in kwargs:
+            raise api_error(openai.BadRequestError, 400, "Error code: 400 - Unrecognized request argument: reasoning_effort")
+        return super()._create(**kwargs)
+
+
+def test_a_refused_effort_stops_an_adaption_run_but_is_dropped_on_openai():
+    backend = OpenAICompatBackend("adaption", client=EffortRejectingClient([]))
+    with pytest.raises(backends.EffortRejectedError, match="ADPLAN_EFFORT"):
+        backend.create(system="s", tools=[], messages=[{"role": "user", "content": "hi"}], model="m", max_tokens=10, effort="low")
+    fatal, _ = backends.error_classes()
+    assert issubclass(backends.EffortRejectedError, fatal)        # main.py stops instead of falling back per case
+
+    client = EffortRejectingClient([("done", [])])
+    backend = OpenAICompatBackend("openai", client=client)
+    reply = backend.create(system="s", tools=[], messages=[{"role": "user", "content": "hi"}], model="m", max_tokens=10, effort="low")
+    assert reply.content[0].text == "done" and client.calls == 2 and backend._send_effort is False
+
+
+def test_reasoning_tokens_are_recorded_apart_from_output_tokens():
+    class Client(FakeChatClient):
+        def _create(self, **kwargs):
+            resp = super()._create(**kwargs)
+            resp.usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=30)
+            return resp
+
+    reply = OpenAICompatBackend("adaption", client=Client([("done", [])])).create(
+        system="s", tools=[], messages=[{"role": "user", "content": "hi"}], model="m", max_tokens=10, effort=None)
+    used = agent_mod.Usage().add("m", reply.usage)
+    assert used["reasoning_tokens"] == 30 and used["output_tokens"] == 50
+    plain = OpenAICompatBackend("adaption", client=FakeChatClient([("done", [])])).create(
+        system="s", tools=[], messages=[{"role": "user", "content": "hi"}], model="m", max_tokens=10, effort=None)
+    assert "reasoning_tokens" not in agent_mod.Usage().add("m", plain.usage)
+
+
 class ReasoningChatClient(FakeChatClient):
     def __init__(self, script, reasoning):
         super().__init__(script)

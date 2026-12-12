@@ -3,10 +3,14 @@
 Everything is loaded into memory once (the whole dataset is under 3 MB of
 rows). Records are plain dicts keyed by their column names. Date columns are
 ISO strings, so string comparison is date comparison.
+
+The dataset is `dataset/` beside the `code/` folder (the challenge checkout's
+layout), or the folder named by ADPLAN_DATASET.
 """
 from __future__ import annotations
 
 import csv
+import os
 import re
 import sqlite3
 from collections import defaultdict
@@ -15,6 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATASET = REPO_ROOT / "dataset"
+DATASET_ENV = "ADPLAN_DATASET"
 
 TABLES = (
     "ab_tests",
@@ -26,6 +31,33 @@ TABLES = (
     "secondary_reports",
     "video_segment_metrics",
 )
+REQUEST_FILES = ("marketing_requests.csv", "sample_marketing_requests.csv")
+REQUIRED_FILES = tuple(f"{name}.sqlite" for name in TABLES) + REQUEST_FILES
+
+
+class DatasetError(FileNotFoundError):
+    """The supplied dataset is not where the solution looks for it."""
+
+
+def dataset_dir() -> Path:
+    """ADPLAN_DATASET when it is set, else `dataset/` beside the `code/` folder."""
+    chosen = os.environ.get(DATASET_ENV, "").strip()
+    return Path(chosen).expanduser() if chosen else DEFAULT_DATASET
+
+
+def check_dataset(dataset: Path) -> None:
+    """Raise DatasetError naming the folder and the missing files, instead of a bare sqlite or CSV error later."""
+    missing = [name for name in REQUIRED_FILES if not (dataset / name).is_file()]
+    if not (dataset / "campaign_briefs").is_dir():
+        missing.append("campaign_briefs/")
+    if not missing:
+        return
+    shown = ", ".join(missing[:4]) + (f" and {len(missing) - 4} more" if len(missing) > 4 else "")
+    origin = f"{DATASET_ENV} points to" if os.environ.get(DATASET_ENV, "").strip() else "Looked for the dataset in"
+    raise DatasetError(
+        f"{origin} {dataset}, which is missing {shown}. Run from the challenge checkout with this code in "
+        f"code/ next to dataset/ (unzip code.zip as code/ there), or set {DATASET_ENV} to the folder that holds "
+        "marketing_requests.csv and the .sqlite tables.")
 
 
 def _num(text: str | None) -> float | None:
@@ -70,10 +102,16 @@ class Request:
 
 
 def _read_table(dataset: Path, name: str) -> list[dict]:
-    con = sqlite3.connect(f"file:{(dataset / (name + '.sqlite')).as_posix()}?mode=ro", uri=True)
+    path = dataset / (name + ".sqlite")
+    try:
+        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.OperationalError as exc:
+        raise DatasetError(f"Cannot open {path}: {exc}") from exc
     con.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in con.execute(f'SELECT * FROM "{name}"')]
+    except sqlite3.OperationalError as exc:
+        raise DatasetError(f"Cannot read table {name} from {path}: {exc}") from exc
     finally:
         con.close()
 
@@ -86,8 +124,9 @@ def _id_key(record_id: str) -> tuple[str, int]:
 class Store:
     """All supplied records, indexed for per-case retrieval."""
 
-    def __init__(self, dataset: Path | str = DEFAULT_DATASET):
-        self.dataset = Path(dataset)
+    def __init__(self, dataset: Path | str | None = None):
+        self.dataset = Path(dataset) if dataset is not None else dataset_dir()
+        check_dataset(self.dataset)
         t = {name: _read_table(self.dataset, name) for name in TABLES}
 
         self.ads: dict[str, dict] = {a["ad_id"]: a for a in t["ads"]}

@@ -28,7 +28,7 @@ from typing import Callable, Iterable
 CODE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CODE_DIR))
 
-from adplan.data import REPO_ROOT, Request, Store  # noqa: E402
+from adplan.data import REPO_ROOT, DatasetError, Request, Store  # noqa: E402
 from adplan.verify import OUTPUT_COLUMNS  # noqa: E402
 
 USAGE_KEYS = ("calls", "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -235,7 +235,11 @@ def main(argv: list[str]) -> int:
     except ImportError:
         pass
 
-    store = Store()
+    try:
+        store = Store()
+    except DatasetError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     cases = select_cases(store, args)
     traces_dir, output = default_paths(args)
     traces_dir.mkdir(parents=True, exist_ok=True)
@@ -250,7 +254,8 @@ def main(argv: list[str]) -> int:
             print(f"Cannot start the model run: {exc}", file=sys.stderr)
             return 2
         identity = planner.run_identity()
-        print(f"provider={planner.config.provider} model={planner.config.model} workers={args.workers}", flush=True)
+        print(f"provider={planner.config.provider} model={planner.config.model} "
+              f"effort={planner.config.effort or 'not sent'} workers={args.workers}", flush=True)
     from adplan.backends import error_classes
     fatal_errors, soft_errors = error_classes()
 
@@ -322,7 +327,7 @@ def main(argv: list[str]) -> int:
     except BaseException as exc:
         if fatal:
             print(f"\nStopped: {type(fatal[0]).__name__}: {fatal[0]}\n"
-                  "Check the API key, ADPLAN_PROVIDER and ADPLAN_MODEL in .env at the repo root.", file=sys.stderr)
+                  "Check the API key, ADPLAN_PROVIDER, ADPLAN_MODEL and ADPLAN_EFFORT in .env at the repo root.", file=sys.stderr)
             return 2
         print(f"\nStopped ({type(exc).__name__}): {len(done)} of {len(cases)} cases finished and their traces are saved in "
               f"{traces_dir}. Rerun with --resume to continue.", file=sys.stderr, flush=True)

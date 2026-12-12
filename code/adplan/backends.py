@@ -24,8 +24,9 @@ from types import SimpleNamespace
 PROVIDERS = {
     "anthropic": {"label": "Anthropic", "key_env": "ANTHROPIC_API_KEY", "base_url": None,
                   "model": "claude-opus-5-5", "judge_model": "claude-sonnet-5-5"},
+    # effort_opt_in: no reasoning_effort by default; default_effort gives one only when ADPLAN_EFFORT is set.
     "adaption": {"label": "Adaption", "key_env": "ADAPTION_API_KEY", "base_url": "https://api.prod.adaptionlabs.ai/api/v1",
-                 "model": "qwen3.5-397b", "judge_model": "qwen3.5-397b", "max_images": 4},
+                 "model": "qwen3.5-397b", "judge_model": "qwen3.5-397b", "max_images": 4, "effort_opt_in": True},
     "openai": {"label": "OpenAI", "key_env": "OPENAI_API_KEY", "base_url": None,
                "model": "gpt-5.1", "judge_model": "gpt-5.1"},
 }
@@ -45,6 +46,11 @@ _UNSUPPORTED = re.compile(r"unsupported|not supported|unrecognized|unknown (?:pa
 
 class EmptyReplyError(Exception):
     """The endpoint answered without a usable choice. Handled like a server error: the case falls back."""
+
+
+class EffortRejectedError(Exception):
+    """The endpoint refused the reasoning_effort that ADPLAN_EFFORT asked for. Stops the run: dropping the setting
+    silently would run the cases on a different setting from the one the traces record."""
 
 
 def _env(name: str) -> str:
@@ -70,10 +76,22 @@ def default_model(provider: str, judge: bool = False) -> str:
     return _env("ADPLAN_MODEL") or PROVIDERS[provider]["model"]
 
 
+def default_effort(provider: str) -> str | None:
+    """The reasoning effort a run requests: ADPLAN_EFFORT when set, else "medium" on OpenAI and Anthropic.
+
+    On Adaption it is opt-in and nothing is sent by default. A setting changes the model's output and cost, so try
+    it on --samples (and sample_check.py) before a full run and keep it for the whole run; --resume treats traces
+    made with another effort as a different run."""
+    chosen = _env("ADPLAN_EFFORT").lower()
+    if chosen:
+        return chosen
+    return None if PROVIDERS[provider].get("effort_opt_in") else "medium"
+
+
 def error_classes() -> tuple[tuple, tuple]:
     """(stop the run, fall back for this case) exception classes across the installed SDKs."""
     import anthropic
-    fatal = [anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError]
+    fatal = [anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError, EffortRejectedError]
     soft = [anthropic.APIStatusError, anthropic.APIConnectionError, EmptyReplyError]
     try:
         import openai
@@ -212,7 +230,11 @@ class OpenAICompatBackend:
         # OpenAI's reasoning models take max_completion_tokens; most compatible servers take max_tokens.
         # The flags are shared by the worker threads; the lock keeps one rejected request from flipping them twice.
         self._max_param = "max_completion_tokens" if provider == "openai" else "max_tokens"
-        self._send_effort = provider == "openai"
+        # reasoning_effort goes out whenever the caller passes an effort. Callers take it from default_effort, which on an
+        # opt-in provider (Adaption) is None unless ADPLAN_EFFORT is set. There a refusal stops the run instead of
+        # quietly dropping the setting; on OpenAI it is dropped once, as before.
+        self._effort_opt_in = bool(spec.get("effort_opt_in"))
+        self._send_effort = provider == "openai" or self._effort_opt_in
         self._flags_lock = threading.Lock()
 
     # -- request ----------------------------------------------------------------
@@ -334,6 +356,9 @@ class OpenAICompatBackend:
                 # such as a context-length error that quotes max_tokens, is re-raised: it is a soft error and the
                 # case falls back, without touching the flags the other workers use.
                 text = str(exc)
+                if sent_effort and "reasoning_effort" in text and self._effort_opt_in:
+                    raise EffortRejectedError(f"{PROVIDERS[self.provider]['label']} refused reasoning_effort={effort!r} "
+                                              f"({text[:300]}). Unset ADPLAN_EFFORT or choose a value it accepts.") from exc
                 if adjustments < 2 and sent_effort and "reasoning_effort" in text:
                     with self._flags_lock:
                         self._send_effort = False
@@ -383,9 +408,12 @@ class OpenAICompatBackend:
         u = getattr(resp, "usage", None)
         prompt = int(getattr(u, "prompt_tokens", 0) or 0)
         cached = int(getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0)
+        # Reasoning tokens are part of completion_tokens; recorded on their own to measure an ADPLAN_EFFORT setting.
+        reasoning_tokens = getattr(getattr(u, "completion_tokens_details", None), "reasoning_tokens", 0)
         usage = SimpleNamespace(input_tokens=max(0, prompt - cached), output_tokens=int(getattr(u, "completion_tokens", 0) or 0),
                                 cache_creation_input_tokens=0, cache_read_input_tokens=cached, cost=getattr(u, "cost", None),
-                                rate_limit_retries=rate_limit_retries)
+                                rate_limit_retries=rate_limit_retries,
+                                reasoning_tokens=reasoning_tokens if isinstance(reasoning_tokens, int) else 0)
         extra = getattr(msg, "model_extra", None)
         return SimpleNamespace(content=blocks, stop_reason=stop, model=getattr(resp, "model", None) or model, usage=usage,
                                message_fields=sorted(extra) if isinstance(extra, dict) else [])
