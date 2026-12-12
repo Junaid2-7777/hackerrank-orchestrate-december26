@@ -528,13 +528,17 @@ def test_a_timestamp_for_an_image_ad_points_into_the_video_the_reference_names(s
 
 @needs_ffprobe
 def test_a_clock_on_a_video_ad_is_still_read_against_its_own_video(store):
-    # case_283: ad_41 has a 15 s video, so "10:01" is checked against it (FAIL); the on-screen quote and the look are
-    # ad_44's, which the trace inspected.
+    # case_283: ad_41 has a 15 s video. "10:01 AM" is the time shown in ad_44's still, not a timestamp; the on-screen
+    # quote and the look are ad_44's, which the trace inspected.
     rec = recommend(ad_variant_id="ad_41", element="visual treatment of messaging", source_id="ad_44",
                     reference="Glowing teal notification bubble in ad_44 image showing \"You're glowing\" at 10:01 AM")
     result = evaluate(store, "case_283", edit=rec, steps=[inspect_step("ad_44")])
-    assert result["evidence"] == FAIL and "creative reference '10:01' runs past the end of ad_41's video" in reasons(result)
+    assert result["evidence"] == PASS
     assert "cites a visual detail" not in reasons(result) and "You're glowing" not in reasons(result)
+    # A bare timestamp past the end of ad_41's video still fails.
+    late = recommend(ad_variant_id="ad_41", element="opening shot", reference="frame at 10:01 of ad_41")
+    result = evaluate(store, "case_283", edit=late, steps=[inspect_step("ad_41")])
+    assert result["evidence"] == FAIL and "creative reference '10:01' runs past the end of ad_41's video" in reasons(result)
 
 
 def test_quoted_copy_of_the_source_ad_or_with_an_escaped_line_break_is_not_misattributed(store):
