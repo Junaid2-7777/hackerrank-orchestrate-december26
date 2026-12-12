@@ -713,3 +713,11 @@ def test_the_run_report_counts_only_matching_traces_and_flags_unpriced_usage(sto
     assert "Trace rows matching output: 36 of 37. Stale (trace row differs from the output row): 1 (case_02)." in evaluation
     assert "Trace rows matching output: 36 of 37." in usage and "claude-opus-5-5" not in usage
     assert "| case_02 | FAIL |" in evaluation and "(stale trace)" in evaluation
+
+
+def test_time_of_day_in_a_creative_is_not_a_video_timestamp():
+    found = lambda text: [m.group(0) for m in evaluator.CLOCK_RANGE.finditer(text)]
+    assert found('Notification in ad_44 image showing "You\'re glowing" at 10:01 AM') == []
+    assert found("lock screen reads 9:41 pm") == []
+    assert found("frame at 00:03.001 of the video") == ["00:03.001"]
+    assert found("window 0:02-0:05 shows the schedule") == ["0:02-0:05"]

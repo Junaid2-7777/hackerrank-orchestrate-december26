@@ -647,7 +647,9 @@ def check_proposed(store: Store, req: Request, pack: dict, c: dict, unallocated:
 
 # ---- creative recommendations ----------------------------------------------------------------------------------
 
-CLOCK_RANGE = re.compile(r"(?<![\d:.])((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?)(?:\s*(?:–|—|-|to)\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?))?(?![\d:])")
+# A time of day shown in a creative ("at 10:01 AM") is not a video timestamp.
+CLOCK_RANGE = re.compile(r"(?<![\d:.])((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?)(?:\s*(?:–|—|-|to)\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?))?"
+                         r"(?![\d:])(?!\s*[AaPp]\.?\s?[Mm]\b)")
 QUOTED = re.compile(r"[“\"]([^”\"]{3,})[”\"]")
 COPY_LINE = re.compile(r"\bcopy line\s*:\s*(.+)$", re.I)
 COPY_MARKER = re.compile(r"\b(?:copy|caption|headline|cta|button|body text|ad text|primary text)\b", re.I)
