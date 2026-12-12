@@ -12,6 +12,10 @@ How the solution in `code/` is built and which rules it encodes. Rules marked "v
 | Comparison findings, test design, creative edits, rationale | Model | Judgment and wording |
 | Hard-constraint check of the final plan | Code (`verify.py`) | The model cannot overspend or fund unproven ads |
 
+## Model provider
+
+The agent loop keeps one message format (content blocks: text, tool call, tool result, image). `backends.py` translates it per provider. Adaption Labs is the default, through OpenAI-compatible Chat Completions at `https://api.prod.adaptionlabs.ai/api/v1`. Chat tool messages carry text only, so frames from `inspect_creative` are sent as a user message right after the tool results. Adaption's docs do not say which models support tool calls, so that is confirmed by a smoke run, not by documentation.
+
 ## Default rules (verified)
 
 - A cell is one ad in one scope. Use the latest snapshot with `reported_on <= as_of`.

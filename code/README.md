@@ -11,7 +11,7 @@ uv venv .venv
 uv pip install --python .venv -r code/requirements.txt
 ```
 
-Credentials: run `ant auth login`, or copy `code/.env.example` to `.env` at the repo root and set `ANTHROPIC_API_KEY`.
+Credentials: copy `code/.env.example` to `.env` at the repo root and set `ADAPTION_API_KEY`. The default provider is Adaption Labs, called through its OpenAI-compatible Chat Completions endpoint. `ADPLAN_PROVIDER=openai` or `anthropic` switches provider with the matching key.
 
 ## Reproduce
 
@@ -36,7 +36,7 @@ Other entry points:
 | `code/evaluation/sample_check.py [csv]` | Compares the engine, or a CSV, with the worked samples. |
 | `python -m pytest code` | Tests. No API calls. |
 
-Settings (environment or `.env`): `ADPLAN_MODEL` (default `claude-opus-5-5`), `ADPLAN_EFFORT` (default `medium`), `ADPLAN_REFUSAL_FALLBACKS` (default `1`), `ADPLAN_JUDGE_MODEL` (default `claude-sonnet-5-5`).
+Settings (environment or `.env`): `ADPLAN_PROVIDER` (default `adaption`), `ADPLAN_MODEL` (default `qwen3.5-397b` on Adaption), `ADPLAN_JUDGE_MODEL`, `ADPLAN_VISION` (set `0` for a text-only model), `ADPLAN_BASE_URL`. All options are listed in `code/.env.example`.
 
 ## How it works
 
@@ -44,7 +44,7 @@ The work is split by what each side is good at. Code owns facts and arithmetic. 
 
 1. **Retrieve** (`adplan/data.py`, `adplan/evidence.py`). For each request the harness loads the campaign brief, the case's scopes, every delivery with its outcome, secondary, funnel and video-segment reports, ad limits, completed comparisons, the campaign's creatives and its peer ads. Any row with `reported_on` after `as_of` is dropped here, so it never reaches the model.
 2. **Compute** (`adplan/metrics.py`, `adplan/engine.py`). Per ad and scope: the latest signed outcome snapshot at the cutoff (dashboard and operational exports never replace it), the primary metric, the secondary rate against the limit, the limit in force (latest `effective_on` at the cutoff), and the resulting cap. A greedy pass books the best fundable cell first, up to its cap.
-3. **Decide** (`adplan/agent.py`, `adplan/prompts.py`). One model loop per request reads the question and the evidence pack. Its tools:
+3. **Decide** (`adplan/agent.py`, `adplan/prompts.py`, `adplan/backends.py`). One model loop per request reads the question and the evidence pack. The loop is provider-neutral: `backends.py` translates it to Chat Completions (Adaption, OpenAI) or the Anthropic Messages API. Its tools:
    - `inspect_creative`: copy, images, or video frames with timestamps from the original video, for a chosen playback window.
    - `recompute_plan`: re-runs step 2 with terms taken from the question (per-ad unit values, a minimum outcome count, a shared cap, an excluded creative, a snapshot override).
    - `calculate`: exact arithmetic.
@@ -75,7 +75,8 @@ Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every
 
 - Expect a few model calls per request (one to read and decide, more when it inspects creatives or recomputes). The system prompt and tool list are cached. Measured tokens and estimated cost are in `evaluation/usage_report.md` after a run.
 - Arithmetic, caps and the verifier are deterministic. Model wording, creative observations and test designs vary between runs. Allocations can vary only where the question states a rule the baseline does not cover, and the verifier bounds them either way.
-- Refusal fallbacks are on: if the main model declines a request, the API retries on a fallback model and the trace records which model served the turn.
+- The planning model must accept tool calls and image input. On a text-only model set `ADPLAN_VISION=0`; creative advice then rests on copy alone.
+- If the API fails for one case after retries, that case books the deterministic baseline and its trace and verdict say so. A bad key or unknown model stops the run.
 
 ## Known limits
 

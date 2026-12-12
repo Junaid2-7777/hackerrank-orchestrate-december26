@@ -16,6 +16,7 @@ sys.path.insert(0, str(CODE_DIR / "evaluation"))
 
 from adplan import offline  # noqa: E402
 from adplan.agent import AgentConfig, Planner, calculate  # noqa: E402
+from adplan.backends import OpenAICompatBackend, default_model, resolve_provider  # noqa: E402
 from adplan.data import Store  # noqa: E402
 from adplan.engine import Directives, allocate, build_cells  # noqa: E402
 from adplan.evidence import build_pack, render_pack  # noqa: E402
@@ -171,7 +172,7 @@ def test_agent_loop_retries_after_a_rejected_plan(store):
         [tool_use("submit_plan", bad, 2)],
         [tool_use("submit_plan", good, 3)],
     ])
-    planner = Planner(store, AgentConfig(model="fake-model", refusal_fallbacks=False), client=client)
+    planner = Planner(store, AgentConfig(provider="anthropic", model="fake-model", refusal_fallbacks=False), client=client)
     trace = planner.run_case(req)
 
     assert trace["mode"] == "agent" and trace["stop"] == "submitted" and trace["problems"] == []
@@ -189,6 +190,71 @@ def test_agent_falls_back_to_baseline_when_no_plan_is_accepted(store):
     bad = offline.submission(store, req)
     bad["allocations"][0]["allocation_usd"] = 9999
     client = FakeClient([[tool_use("submit_plan", bad, n)] for n in range(3)])
-    trace = Planner(store, AgentConfig(model="fake-model", refusal_fallbacks=False), client=client).run_case(req)
+    trace = Planner(store, AgentConfig(provider="anthropic", model="fake-model", refusal_fallbacks=False), client=client).run_case(req)
     assert trace["mode"] == "agent_fallback" and trace["fallback_reason"] == "submit_attempts_exhausted"
     assert trace["problems"] == [] and trace["rejected_problems"]
+
+
+# ---- OpenAI-compatible backend (Adaption, OpenAI) ------------------------------
+
+
+class FakeChatClient:
+    """Stands in for an OpenAI-compatible client: replays scripted chat completions."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.requests = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.requests.append(json.loads(json.dumps(kwargs)))     # also proves the request is plain JSON
+        text, calls = self.script.pop(0)
+        message = SimpleNamespace(content=text, refusal=None, tool_calls=[
+            SimpleNamespace(id=f"call_{len(self.requests)}_{i}", function=SimpleNamespace(name=name, arguments=arguments))
+            for i, (name, arguments) in enumerate(calls)])
+        usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=50, prompt_tokens_details=SimpleNamespace(cached_tokens=400))
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if calls else "stop")],
+                               usage=usage, model="qwen3.5-397b")
+
+
+def test_provider_defaults_to_adaption(monkeypatch):
+    for name in ("ADPLAN_PROVIDER", "ADPLAN_MODEL", "ADAPTION_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    assert resolve_provider() == "adaption" and default_model("adaption") == "qwen3.5-397b"
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    assert resolve_provider() == "openai"
+    monkeypatch.setenv("ADPLAN_PROVIDER", "anthropic")
+    assert resolve_provider() == "anthropic"
+    with pytest.raises(RuntimeError):
+        OpenAICompatBackend("adaption")          # no key configured
+
+
+def test_agent_loop_on_an_openai_compatible_endpoint(store):
+    req = store.requests["case_71"]              # video ads: the creative comes back as frames
+    good = offline.submission(store, req)
+    client = FakeChatClient([
+        ("Looking at the creative.", [("inspect_creative", json.dumps({"ad_id": "ad_200", "start_s": 0.4, "end_s": 4.4, "frames": 2}))]),
+        (None, [("submit_plan", '{"allocations": [')]),          # truncated arguments
+        (None, [("submit_plan", json.dumps(good))]),
+    ])
+    planner = Planner(store, AgentConfig(provider="adaption", model="qwen3.5-397b"), client=client)
+    trace = planner.run_case(req)
+
+    assert trace["mode"] == "agent" and trace["stop"] == "submitted" and trace["provider"] == "adaption"
+    assert [(s["tool"], s["is_error"]) for s in trace["steps"] if s["type"] == "tool"] == \
+        [("inspect_creative", False), ("submit_plan", True), ("submit_plan", False)]
+    # Cached prompt tokens are split out of the input count.
+    assert trace["usage"]["input_tokens"] == 1800 and trace["usage"]["cache_read_input_tokens"] == 1200
+
+    first, second = client.requests[0], client.requests[1]
+    assert first["messages"][0]["role"] == "system" and first["tool_choice"] == "auto" and first["max_tokens"] == 16000
+    assert {t["function"]["name"] for t in first["tools"]} == {"inspect_creative", "recompute_plan", "calculate", "submit_plan"}
+    # The assistant turn is replayed as a tool call, its result as a tool message, and the frames as a user message after it.
+    roles = [m["role"] for m in second["messages"]]
+    assert roles == ["system", "user", "assistant", "tool", "user"]
+    assert second["messages"][2]["tool_calls"][0]["function"]["name"] == "inspect_creative"
+    assert second["messages"][3]["tool_call_id"] == second["messages"][2]["tool_calls"][0]["id"]
+    images = [p for p in second["messages"][4]["content"] if p["type"] == "image_url"]
+    assert len(images) == 2 and images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    # The rejected call comes back to the model as an error it can act on.
+    assert client.requests[2]["messages"][-1]["content"].startswith("ERROR: The tool arguments were not valid JSON")

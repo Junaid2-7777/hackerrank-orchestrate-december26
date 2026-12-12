@@ -31,8 +31,19 @@ from adplan.evidence import build_pack, decision_metrics, render_pack  # noqa: E
 from adplan.metrics import clean  # noqa: E402
 from adplan.verify import EPS, OUTPUT_COLUMNS, check_allocations, resolve_source  # noqa: E402
 
-# USD per million tokens: input, output, cache read, cache write (5-minute, 1.25x input).
+# Per million tokens: input, output, cache read, cache write. Claude prices are USD list prices.
+# Adaption prices are from its models page, which quotes them in credits (taken here as USD, an assumption).
+# A model missing from the table can be priced with ADPLAN_PRICE_INPUT / ADPLAN_PRICE_OUTPUT / ADPLAN_PRICE_CACHED.
 PRICES = {
+    "qwen3.5-397b": (0.55, 3.50, 0.23, 0.55),
+    "qwen-SEA-LION-v5-397b-a17b-plus": (0.55, 3.50, 0.23, 0.55),
+    "qwen3.8-27b": (0.039, 1.25, 0.0039, 0.039),
+    "glm-5.2": (1.40, 4.40, 0.26, 1.40),
+    "glm-5.3-flash": (0.15, 0.50, 0.03, 0.15),
+    "gemma-4-31b-it": (0.09, 0.34, 0.05, 0.09),
+    "gemma-4-26b-a4b-it": (0.077, 0.26, 0.043, 0.077),
+    "deepseek-v4-flash": (0.045, 0.14, 0.0015, 0.045),
+    "nemotron-SEA-LION-v4.8-120b-a12b": (0.08, 0.45, 0.016, 0.08),
     "claude-fable-5-2": (8.00, 40.00, 0.20, 10.00),
     "claude-opus-5-5": (4.00, 20.00, 0.20, 5.00),
     "claude-opus-5": (5.00, 25.00, 0.50, 6.25),
@@ -275,10 +286,12 @@ JUDGE_TOOL = {
 
 
 def judge_cases(store: Store, cases: list[Request], rows: dict[str, dict], workers: int) -> tuple[dict[str, dict], dict]:
-    import anthropic
     from concurrent.futures import ThreadPoolExecutor
-    model = os.environ.get("ADPLAN_JUDGE_MODEL", "claude-sonnet-5-5")
-    client = anthropic.Anthropic()
+    from adplan.backends import default_model, error_classes, make_backend, resolve_provider
+    provider = resolve_provider()
+    model = default_model(provider, judge=True)
+    backend = make_backend(provider)
+    fatal_errors, soft_errors = error_classes()
     usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
 
     def one(req: Request):
@@ -290,15 +303,10 @@ def judge_cases(store: Store, cases: list[Request], rows: dict[str, dict], worke
                    f"{req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct:g}%\nQuestion: {req.question}\n\n"
                    f"# Evidence\n{render_pack(build_pack(store, req))}\n\n# Plan\n{json.dumps(plan, ensure_ascii=False, indent=1)}")
         try:
-            resp = client.messages.create(model=model, max_tokens=4000, output_config={"effort": "medium"},
-                                          system=[{"type": "text", "text": JUDGE_SYSTEM, "cache_control": {"type": "ephemeral"}}],
-                                          tools=[JUDGE_TOOL], messages=[{"role": "user", "content": content}])
-        except anthropic.RateLimitError as exc:
-            return req.case_id, {"error": f"rate limited: {exc}"}, None
-        except anthropic.APIStatusError as exc:
-            return req.case_id, {"error": f"API error {exc.status_code}"}, None
-        except anthropic.APIConnectionError as exc:
-            return req.case_id, {"error": f"connection error: {exc}"}, None
+            resp = backend.create(system=JUDGE_SYSTEM, tools=[JUDGE_TOOL], messages=[{"role": "user", "content": content}],
+                                  model=model, max_tokens=4000, effort="medium")
+        except fatal_errors + soft_errors as exc:
+            return req.case_id, {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}, None
         review = next((b.input for b in resp.content if b.type == "tool_use" and b.name == "record_review"), None)
         return req.case_id, review if isinstance(review, dict) else {"error": "no review recorded"}, resp.usage
 
@@ -311,14 +319,19 @@ def judge_cases(store: Store, cases: list[Request], rows: dict[str, dict], worke
                 usage["calls"] += 1
                 for k in list(usage)[1:]:
                     usage[k] += int(getattr(u, k, 0) or 0)
-    return reviews, {model: usage}
+    return reviews, {(provider, model): usage}
 
 
 # ---- reports -----------------------------------------------------------------
 
 
 def cost(model: str, u: dict) -> float | None:
+    if u.get("reported_cost_usd"):          # the provider returned the cost with the usage
+        return float(u["reported_cost_usd"])
     price = PRICES.get(model)
+    if price is None and os.environ.get("ADPLAN_PRICE_INPUT") and os.environ.get("ADPLAN_PRICE_OUTPUT"):
+        p_in, p_out = float(os.environ["ADPLAN_PRICE_INPUT"]), float(os.environ["ADPLAN_PRICE_OUTPUT"])
+        price = (p_in, p_out, float(os.environ.get("ADPLAN_PRICE_CACHED") or p_in), p_in)
     if price is None:
         return None
     p_in, p_out, p_read, p_write = price
@@ -326,23 +339,28 @@ def cost(model: str, u: dict) -> float | None:
             + u["cache_creation_input_tokens"] * p_write) / 1_000_000
 
 
-def usage_from_traces(traces: dict[str, dict]) -> dict[str, dict]:
+def usage_from_traces(traces: dict[str, dict]) -> dict[tuple, dict]:
+    """Token totals keyed by (provider, model actually served)."""
     keys = ("calls", "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-    by_model: dict[str, dict] = {}
+    by_model: dict[tuple, dict] = {}
     for t in traces.values():
         for step in t.get("steps", []):
             if step.get("type") == "model":
-                total = by_model.setdefault(step.get("served_by") or t.get("model") or "unknown", {k: 0 for k in keys})
+                key = (t.get("provider") or "anthropic", step.get("served_by") or t.get("model") or "unknown")
+                total = by_model.setdefault(key, {k: 0 for k in keys} | {"reported_cost_usd": 0.0})
                 for k in keys:
                     total[k] += int(step["usage"].get(k, 0))
+                total["reported_cost_usd"] += float(step["usage"].get("reported_cost_usd", 0) or 0)
     return by_model
 
 
 def write_usage_report(path: Path, n_requests: int, agent_usage: dict, judge_usage: dict, modes: dict) -> None:
     lines = ["# Token usage and cost", "",
              f"Requests in the run: {n_requests}. Plans by mode: " + (", ".join(f"{k} {v}" for k, v in sorted(modes.items())) or "none") + ".",
-             "Counts come from the API usage fields recorded in each case trace. Costs use the per-million-token list prices in "
-             "`evaluation/main.py` (`PRICES`) and are estimates.", ""]
+             "Counts come from the API usage fields recorded in each case trace. Cost is the provider-reported cost when the API returns "
+             "one, otherwise tokens times the per-million-token prices in `evaluation/main.py` (`PRICES`). Adaption publishes its prices in "
+             "credits; they are shown here as USD on the assumption of one credit per dollar. Cached input tokens are counted separately "
+             "from input tokens.", ""]
 
     def table(title: str, usage: dict) -> tuple[int, float]:
         lines.extend([f"## {title}", ""])
@@ -352,12 +370,13 @@ def write_usage_report(path: Path, n_requests: int, agent_usage: dict, judge_usa
         lines.extend(["| Provider | Model | Calls | Input tokens | Cache write tokens | Cache read tokens | Output tokens | Total tokens | Est. cost (USD) |",
                       "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
         tokens, dollars = 0, 0.0
-        for model, u in sorted(usage.items()):
+        from adplan.backends import PROVIDERS
+        for (provider, model), u in sorted(usage.items()):
             total = u["input_tokens"] + u["output_tokens"] + u["cache_creation_input_tokens"] + u["cache_read_input_tokens"]
             c = cost(model, u)
             tokens += total
             dollars += c or 0.0
-            lines.append(f"| Anthropic | {model} | {u['calls']} | {u['input_tokens']:,} | {u['cache_creation_input_tokens']:,} | "
+            lines.append(f"| {PROVIDERS.get(provider, {}).get('label', provider)} | {model} | {u['calls']} | {u['input_tokens']:,} | {u['cache_creation_input_tokens']:,} | "
                          f"{u['cache_read_input_tokens']:,} | {u['output_tokens']:,} | {total:,} | {'n/a' if c is None else f'{c:.2f}'} |")
         lines.append("")
         return tokens, dollars

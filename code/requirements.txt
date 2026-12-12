@@ -3,6 +3,7 @@
 #   (or: python -m venv .venv && .venv/Scripts/pip install -r code/requirements.txt)
 # sqlite3, csv and json come from the standard library.
 anthropic==2.20.0
+openai==3.68.0
 python-dotenv==1.2.4
 pillow==13.0.0
 pytest==9.2.0

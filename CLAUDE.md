@@ -36,7 +36,7 @@ HackerRank Orchestrate December 2026, "Are the Campaigns Working?". Build an age
 - After any engine change run `.venv/Scripts/python -X utf8 code/evaluation/sample_check.py`. It must report 37/37.
 - Dev runs (`--samples`, `--cases`, `--offline --output ...`) write to `output.*.csv` and `code/traces-dev/`, both gitignored. Only a full model run writes `output.csv` and `code/traces/`.
 - `ffmpeg` and `ffprobe` are on `PATH` for extracting video frames at segment timestamps.
-- Secrets go in `.env` at the repo root (gitignored).
+- Secrets go in `.env` at the repo root (gitignored). The model provider is Adaption Labs (`ADPLAN_PROVIDER=adaption`, `ADAPTION_API_KEY`), reached through its OpenAI-compatible endpoint with the `openai` SDK. `code/adplan/backends.py` also supports `openai` and `anthropic`.
 - The Windows console is cp1252. Dataset text has curly quotes, en dashes and emoji, so run Python with `-X utf8` and open files with `encoding="utf-8"`.
 
 ## Rules for the solution

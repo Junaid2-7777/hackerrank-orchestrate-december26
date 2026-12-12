@@ -14,26 +14,28 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-import anthropic
-
 from . import creative, offline
+from .backends import default_model, make_backend, resolve_provider
 from .data import Request, Store
 from .engine import Directives
 from .evidence import build_pack, render_cells, render_pack
 from .prompts import SYSTEM_PROMPT, user_prompt
 from .verify import assemble
 
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-
-
 @dataclass
 class AgentConfig:
-    model: str = field(default_factory=lambda: os.environ.get("ADPLAN_MODEL", "claude-opus-5-5"))
+    provider: str = field(default_factory=resolve_provider)
+    model: str = ""
     effort: str = field(default_factory=lambda: os.environ.get("ADPLAN_EFFORT", "medium"))
     max_tokens: int = 16000
     max_turns: int = 10
     max_submit_attempts: int = 3
     refusal_fallbacks: bool = field(default_factory=lambda: os.environ.get("ADPLAN_REFUSAL_FALLBACKS", "1") != "0")
+    vision: bool = field(default_factory=lambda: os.environ.get("ADPLAN_VISION", "1") != "0")
+
+    def __post_init__(self):
+        if not self.model:
+            self.model = default_model(self.provider)
 
 
 DIRECTIVES_SCHEMA = {
@@ -159,10 +161,13 @@ class Usage:
             "cache_creation_input_tokens": int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
             "cache_read_input_tokens": int(getattr(usage, "cache_read_input_tokens", 0) or 0),
         }
+        reported = getattr(usage, "cost", None)
+        if isinstance(reported, (int, float)) and not isinstance(reported, bool):
+            row["reported_cost_usd"] = float(reported)
         with self._lock:
-            total = self.by_model.setdefault(model, {k: 0 for k in row})
+            total = self.by_model.setdefault(model, {})
             for k, v in row.items():
-                total[k] += v
+                total[k] = total.get(k, 0) + v
         return row
 
 
@@ -191,42 +196,31 @@ def retrieval_steps(req: Request, pack: dict) -> list[dict]:
 def offline_case(store: Store, req: Request, note: str = "offline mode") -> dict:
     pack = build_pack(store, req)
     result = assemble(store, req, offline.submission(store, req))
-    return {"case_id": req.case_id, "mode": "offline", "note": note, "model": None, "steps": retrieval_steps(req, pack),
+    return {"case_id": req.case_id, "mode": "offline", "note": note, "provider": None, "model": None, "steps": retrieval_steps(req, pack),
             "usage": {}, "directives": result["directives"], "problems": result["problems"], "row": result["row"]}
 
 
 class Planner:
-    def __init__(self, store: Store, config: AgentConfig | None = None, client: anthropic.Anthropic | None = None):
+    def __init__(self, store: Store, config: AgentConfig | None = None, client=None):
         self.store = store
         self.config = config or AgentConfig()
-        self.client = client or anthropic.Anthropic()
+        self.backend = make_backend(self.config.provider, client=client, refusal_fallbacks=self.config.refusal_fallbacks,
+                                    vision=self.config.vision)
         self.usage = Usage()
-        self._use_fallbacks = self.config.refusal_fallbacks
 
     # -- model call -----------------------------------------------------------
 
     def _create(self, messages: list[dict]):
-        kwargs = dict(
-            model=self.config.model,
-            max_tokens=self.config.max_tokens,
-            system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            tools=TOOLS,
-            output_config={"effort": self.config.effort},
-            messages=messages,
-        )
-        if self._use_fallbacks:
-            try:
-                return self.client.beta.messages.create(betas=[FALLBACK_BETA], fallbacks="default", **kwargs)
-            except anthropic.BadRequestError as exc:
-                if "fallback" not in str(exc).lower():
-                    raise
-                self._use_fallbacks = False   # this model or account does not take the parameter
-        return self.client.messages.create(**kwargs)
+        cfg = self.config
+        return self.backend.create(system=SYSTEM_PROMPT, tools=TOOLS, messages=messages, model=cfg.model,
+                                   max_tokens=cfg.max_tokens, effort=cfg.effort)
 
     # -- tools ----------------------------------------------------------------
 
     def _run_tool(self, req: Request, name: str, args: dict, state: dict) -> tuple[list[dict] | str, bool, dict]:
         """Returns (tool_result content, is_error, trace summary)."""
+        if "_invalid_json" in args:
+            return "The tool arguments were not valid JSON. Call the tool again with a complete JSON object.", True, {"error": "invalid JSON arguments"}
         if name == "inspect_creative":
             blocks, summary = creative.inspect(self.store, req.campaign_id, str(args.get("ad_id", "")), args.get("start_s"),
                                                args.get("end_s"), args.get("frames"))
@@ -263,7 +257,7 @@ class Planner:
         cfg = self.config
         started = time.time()
         pack = build_pack(self.store, req)
-        trace = {"case_id": req.case_id, "mode": "agent", "model": cfg.model, "effort": cfg.effort,
+        trace = {"case_id": req.case_id, "mode": "agent", "provider": cfg.provider, "model": cfg.model, "effort": cfg.effort,
                  "steps": retrieval_steps(req, pack),
                  "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}
         messages: list[dict] = [{"role": "user", "content": user_prompt(req, render_pack(pack))}]
@@ -274,7 +268,7 @@ class Planner:
             response = self._create(messages)
             used = self.usage.add(response.model or cfg.model, response.usage)
             for k, v in used.items():
-                trace["usage"][k] += v
+                trace["usage"][k] = trace["usage"].get(k, 0) + v
             text = " ".join(b.text for b in response.content if b.type == "text").strip()
             trace["steps"].append({"type": "model", "stop_reason": response.stop_reason, "served_by": response.model,
                                    "text": text[:2000], "usage": used})

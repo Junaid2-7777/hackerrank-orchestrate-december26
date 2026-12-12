@@ -91,8 +91,14 @@ def main(argv: list[str]) -> int:
     from adplan import agent as agent_mod
     planner = None
     if not args.offline:
-        planner = agent_mod.Planner(store)
-        print(f"model={planner.config.model} effort={planner.config.effort} workers={args.workers}", flush=True)
+        try:
+            planner = agent_mod.Planner(store)
+        except RuntimeError as exc:
+            print(f"Cannot start the model run: {exc}", file=sys.stderr)
+            return 2
+        print(f"provider={planner.config.provider} model={planner.config.model} workers={args.workers}", flush=True)
+    from adplan.backends import error_classes
+    fatal_errors, soft_errors = error_classes()
 
     lock = threading.Lock()
     done: dict[str, dict] = {}
@@ -118,21 +124,15 @@ def main(argv: list[str]) -> int:
         if args.offline:
             trace = agent_mod.offline_case(store, req)
         else:
-            import anthropic
             try:
                 trace = planner.run_case(req)
-            except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+            except fatal_errors as exc:      # bad key, no access, unknown model: every case would fail the same way
                 fatal.append(exc)
                 raise
-            except anthropic.RateLimitError as exc:
-                trace = agent_mod.offline_case(store, req, note=f"rate limited after retries: {exc}")
+            except soft_errors as exc:       # rate limit after retries, server or connection error: keep the run going
+                trace = agent_mod.offline_case(store, req, note=f"{type(exc).__name__}: {exc}")
                 trace["mode"] = "agent_fallback"
-            except anthropic.APIStatusError as exc:
-                trace = agent_mod.offline_case(store, req, note=f"API error {exc.status_code}: {exc}")
-                trace["mode"] = "agent_fallback"
-            except anthropic.APIConnectionError as exc:
-                trace = agent_mod.offline_case(store, req, note=f"connection error: {exc}")
-                trace["mode"] = "agent_fallback"
+                trace["provider"], trace["model"] = planner.config.provider, planner.config.model
         (traces_dir / f"{req.case_id}.json").write_text(json.dumps(trace, ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
         return trace
 
@@ -147,7 +147,7 @@ def main(argv: list[str]) -> int:
                     for f in futures:
                         f.cancel()
                     print(f"\nStopped: {type(fatal[0]).__name__}: {fatal[0]}\n"
-                          "Authenticate with `ant auth login`, or set ANTHROPIC_API_KEY in .env at the repo root.", file=sys.stderr)
+                          "Check the API key, ADPLAN_PROVIDER and ADPLAN_MODEL in .env at the repo root.", file=sys.stderr)
                     return 2
                 raise exc
             with lock:
