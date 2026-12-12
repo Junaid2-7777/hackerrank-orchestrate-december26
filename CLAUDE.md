@@ -19,8 +19,9 @@ HackerRank Orchestrate December 2026, "Are the Campaigns Working?". Build an age
 | Path | Purpose |
 | --- | --- |
 | `code/main.py` | Agent entry point. Writes `output.csv` at the repo root and traces to `code/traces/`. `--offline` runs without a model. |
-| `code/adplan/` | `data` (load), `metrics` + `engine` (deterministic rules), `evidence` (pack and citations), `agent` + `prompts` (model loop), `verify` (hard checks), `creative` (frames), `offline` (baseline). |
+| `code/adplan/` | `data` (load), `metrics` + `engine` (deterministic rules and booking modes), `terms` (terms parsed from the request), `evidence` (pack, checklist and citations), `agent` + `prompts` (model loop), `backends` (providers, rate limits), `verify` (hard checks, directive and exclusion guards), `creative` (frames and contact sheets), `offline` (baseline). |
 | `code/evaluation/main.py` | Evaluator. Writes `code/evaluation/evaluation.md` and `usage_report.md`. `sample_check.py` compares with the worked samples. |
+| `code/package.py` | Checks a finished run and builds `code.zip` via `submission-stage/`. `--check-only` writes nothing. |
 | `code/tests/` | pytest suite. No API calls. |
 | `code/requirements.txt`, `code/.env.example`, `code/README.md` | Ship inside `code.zip`. |
 | `dataset/` | Supplied inputs. Read-only. Never edit, including `dataset/output.csv` (header template). |
@@ -34,7 +35,7 @@ HackerRank Orchestrate December 2026, "Are the Campaigns Working?". Build an age
 - Run: `.venv/Scripts/python code/main.py`
 - Tests: `.venv/Scripts/python -m pytest code`
 - After any engine change run `.venv/Scripts/python -X utf8 code/evaluation/sample_check.py`. It must report 37/37.
-- Dev runs (`--samples`, `--cases`, `--offline --output ...`) write to `output.*.csv` and `code/traces-dev/`, both gitignored. Only a full model run writes `output.csv` and `code/traces/`.
+- Dev runs (`--samples`, `--cases`, `--limit`, `--offline --output ...`) write to `output.*.csv` and `code/traces-dev/` or `code/traces-cases/`, all gitignored. Only a full model run writes `output.csv` and `code/traces/`.
 - `ffmpeg` and `ffprobe` are on `PATH` for extracting video frames at segment timestamps.
 - Secrets go in `.env` at the repo root (gitignored). The model provider is Adaption Labs (`ADPLAN_PROVIDER=adaption`, `ADAPTION_API_KEY`), reached through its OpenAI-compatible endpoint with the `openai` SDK. `code/adplan/backends.py` also supports `openai` and `anthropic`.
 - The Windows console is cp1252. Dataset text has curly quotes, en dashes and emoji, so run Python with `-X utf8` and open files with `encoding="utf-8"`.
