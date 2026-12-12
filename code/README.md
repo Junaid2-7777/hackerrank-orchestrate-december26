@@ -63,13 +63,13 @@ Each case writes a trace to `code/traces/<case_id>.json`: retrieval steps, every
 
 ## How the evaluator reviews a run
 
-`evaluation/main.py` re-derives every case from the dataset and gives `PASS`, `REVIEW` or `FAIL` for three stages:
+`evaluation/main.py` re-derives every case from the dataset and gives `PASS`, `REVIEW` or `FAIL` for three stages. Its reference booking is the default rules plus the terms parsed from the request (`terms.py`), never the agent's own directives: each directive is checked against the question and the records first, and only the grounded ones are replayed.
 
-- **Evidence**: the trace shows the right brief, scopes and cutoff; every citation is real, in scope and visible at the cutoff; funded placements cite their reports, scope and limit; visual claims have an inspection in the trace.
-- **Reasoning**: metrics match an independent recomputation; analyzed comparisons use recorded IDs, arms and figures; proposed tests are complete and their cost fields reconcile.
-- **Decision**: eligibility, proof, caps, budget and the unallocated amount hold. A booking that departs from the default-rule baseline without a recorded directive is flagged.
+- **Evidence**: the trace produced this exact row (otherwise it is a stale trace and its usage is not counted); the harness's brief, scope and cutoff steps are present (trace completeness); every citation is real, in scope, visible at the cutoff and shown in the evidence pack; funded placements cite their reports, scope and limit; a record ID written in the rationale, findings or creative fields is citable for the case; creative recommendations name an ad of the campaign and a resolvable source, their timestamps fall inside the video (`ffprobe`) and inside a window the trace inspected, and copy they quote is the ad's own.
+- **Reasoning**: metrics match an independent recomputation; analyzed comparisons use recorded IDs and arms, give each confirmed arm's figures, and do not contradict the recorded limit verdicts or the cheaper arm, or credit one element when the catalog shows the arms differ in several; proposed tests are complete and their cost and deadline fields match the price and timing the request states; the plan delivers what the question asks for (a proposed test, a creative reference, the completed comparisons); a figure computed with `calculate` and written under a metric label it does not match is flagged.
+- **Decision**: eligibility, proof, caps (cell, scope, shared, block, fixed option), budget and the unallocated amount hold. A directive that raises a cap, swaps in an operational or superseded snapshot, or contradicts a parsed term fails. A booking that departs from the reference rests either on grounded directives (noted) or is flagged, and cases the records alone cannot settle (a tie broken by ID order, a creative check, an address check, unreadable fixed options) are always flagged.
 
-`REVIEW` means no hard rule failed but a person should confirm it. `--judge` adds a second model that reads the question, the evidence and the plan and reports unsupported claims or missed instructions.
+`REVIEW` means no hard rule failed but a person should confirm it; checks that read wording never go beyond `REVIEW`. The usage report counts only traces whose row is in the output, adds provider-reported cost to table prices for the calls without one, matches served model IDs to `PRICES` by prefix (`claude-opus-5-5-uc` is priced as `claude-opus-5-5`), and marks the totals incomplete (exit status 1) when a model has no price. `--judge` adds a second model that reads the question, the evidence and the plan and reports unsupported claims or missed instructions.
 
 ## Cost, speed and repeatability
 

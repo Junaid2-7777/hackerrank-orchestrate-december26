@@ -133,19 +133,26 @@ def attempts_from(old: dict) -> list[dict]:
     new trace as previous_attempts so the usage report still counts every call behind the output."""
     out = [a for a in old.get("previous_attempts") or [] if isinstance(a, dict)]
     per_model: dict[str, dict] = {}
+    # Tokens of the calls the provider did not price, so the evaluator can price exactly those from its table.
+    unreported: dict[str, dict] = {}
     for step in old.get("steps") or []:
         if not isinstance(step, dict) or step.get("type") != "model":
             continue
         usage = step.get("usage") or {}
-        total = per_model.setdefault(step.get("served_by") or old.get("model") or "unknown", {k: 0 for k in USAGE_KEYS})
+        served_by = step.get("served_by") or old.get("model") or "unknown"
+        total = per_model.setdefault(served_by, {k: 0 for k in USAGE_KEYS})
+        split = unreported.setdefault(served_by, {k: 0 for k in USAGE_KEYS[1:]})
         for k in USAGE_KEYS:
             total[k] += int(usage.get(k, 0) or 0)
+        if "reported_cost_usd" not in usage:
+            for k in USAGE_KEYS[1:]:
+                split[k] += int(usage.get(k, 0) or 0)
         for k in ("reported_cost_usd", "rate_limit_retries"):
             if usage.get(k):
                 total[k] = total.get(k, 0) + usage[k]
     for served_by, usage in per_model.items():
         out.append({"mode": old.get("mode"), "stop": old.get("stop") or old.get("fallback_reason"), "provider": old.get("provider"),
-                    "model": old.get("model"), "served_by": served_by, "usage": usage})
+                    "model": old.get("model"), "served_by": served_by, "usage": usage, "unreported_usage": unreported[served_by]})
     return out
 
 
