@@ -20,7 +20,7 @@ PROVIDERS = {
     "anthropic": {"label": "Anthropic", "key_env": "ANTHROPIC_API_KEY", "base_url": None,
                   "model": "claude-opus-5-5", "judge_model": "claude-sonnet-5-5"},
     "adaption": {"label": "Adaption", "key_env": "ADAPTION_API_KEY", "base_url": "https://api.prod.adaptionlabs.ai/api/v1",
-                 "model": "qwen3.5-397b", "judge_model": "qwen3.5-397b"},
+                 "model": "qwen3.5-397b", "judge_model": "qwen3.5-397b", "max_images": 4},
     "openai": {"label": "OpenAI", "key_env": "OPENAI_API_KEY", "base_url": None,
                "model": "gpt-5.1", "judge_model": "gpt-5.1"},
 }
@@ -101,9 +101,11 @@ class AnthropicBackend:
 class OpenAICompatBackend:
     """Chat Completions on any OpenAI-compatible endpoint (OpenAI, Adaption)."""
 
-    def __init__(self, provider: str, client=None, vision: bool = True):
+    def __init__(self, provider: str, client=None, vision: bool = True, max_images: int | None = None):
         self.provider = provider
         spec = PROVIDERS[provider]
+        # Adaption rejects a request with more than 4 images in it (measured 2026-12-12; the docs do not say).
+        self.max_images = max_images if max_images is not None else int(_env("ADPLAN_MAX_IMAGES") or spec.get("max_images") or 0)
         if client is None:
             import openai
             key = _env(spec["key_env"])
@@ -164,7 +166,24 @@ class OpenAICompatBackend:
                         followup.append({"type": "text", "text": part["text"]})
                 if followup:
                     out.append({"role": "user", "content": followup})
+        if self.max_images:
+            self._cap_images(out)
         return out
+
+    def _cap_images(self, out: list[dict]) -> None:
+        """Keep only the newest images; older ones become a short note the model can act on."""
+        seen = 0
+        for m in reversed(out):
+            if not isinstance(m.get("content"), list):
+                continue
+            parts = m["content"]
+            for i in range(len(parts) - 1, -1, -1):
+                if parts[i].get("type") != "image_url":
+                    continue
+                seen += 1
+                if seen > self.max_images:
+                    parts[i] = {"type": "text", "text": "(An image shown earlier was removed to stay within the image limit. "
+                                                        "Call inspect_creative again if you need to see it.)"}
 
     # -- call -------------------------------------------------------------------
 

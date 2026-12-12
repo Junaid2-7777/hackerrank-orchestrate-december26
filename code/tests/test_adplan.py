@@ -255,6 +255,21 @@ def test_agent_loop_on_an_openai_compatible_endpoint(store):
     assert second["messages"][2]["tool_calls"][0]["function"]["name"] == "inspect_creative"
     assert second["messages"][3]["tool_call_id"] == second["messages"][2]["tool_calls"][0]["id"]
     images = [p for p in second["messages"][4]["content"] if p["type"] == "image_url"]
-    assert len(images) == 2 and images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    # Video frames arrive as one labelled contact sheet.
+    assert len(images) == 1 and images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     # The rejected call comes back to the model as an error it can act on.
     assert client.requests[2]["messages"][-1]["content"].startswith("ERROR: The tool arguments were not valid JSON")
+
+
+def test_image_cap_keeps_only_the_newest_images():
+    backend = OpenAICompatBackend("adaption", client=object(), max_images=2)
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}}
+    messages = [{"role": "user", "content": "plan"}]
+    for n in range(3):
+        messages.append({"role": "assistant", "content": [SimpleNamespace(type="tool_use", id=f"t{n}", name="inspect_creative", input={})]})
+        messages.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": [img, img]}]})
+    chat = backend.to_chat("system", messages)
+    kept = [p for m in chat if isinstance(m["content"], list) for p in m["content"] if p["type"] == "image_url"]
+    assert len(kept) == 2
+    last = chat[-1]["content"]
+    assert [p["type"] for p in last].count("image_url") == 2      # the newest call keeps its images

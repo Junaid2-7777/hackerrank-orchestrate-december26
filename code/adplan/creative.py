@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from .data import REPO_ROOT, Store
 
@@ -62,6 +62,35 @@ def frame_at(path: Path, seconds: float) -> bytes | None:
     return data
 
 
+def contact_sheet(frames: list[tuple[float, bytes]], cell: int = 360) -> bytes:
+    """Tile frames into one JPEG, each labelled with its timestamp. Keeps a video to one image per call,
+    which matters for endpoints that cap the number of images in a request."""
+    tiles = []
+    for t, data in frames:
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        img.thumbnail((cell, cell))
+        tiles.append((t, img))
+    cols = min(len(tiles), 4 if len(tiles) > 6 else 3)
+    rows = -(-len(tiles) // cols)
+    tw = max(im.width for _, im in tiles)
+    th = max(im.height for _, im in tiles)
+    label_h = 22
+    sheet = Image.new("RGB", (cols * tw + (cols - 1) * 4, rows * (th + label_h) + (rows - 1) * 4), "white")
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.load_default(size=16)
+    except TypeError:          # Pillow without sized default fonts
+        font = ImageFont.load_default()
+    for i, (t, im) in enumerate(tiles):
+        x, y = (i % cols) * (tw + 4), (i // cols) * (th + label_h + 4)
+        draw.rectangle([x, y, x + tw - 1, y + label_h - 1], fill="black")
+        draw.text((x + 6, y + 3), f"#{i + 1}  {_stamp(t)}", fill="white", font=font)
+        sheet.paste(im, (x, y + label_h))
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=82)
+    return buf.getvalue()
+
+
 def _stamp(seconds: float) -> str:
     return f"{int(seconds // 60):02d}:{seconds % 60:06.3f}".rstrip("0").rstrip(".")
 
@@ -98,14 +127,18 @@ def inspect(store: Store, campaign_id: str, ad_id: str, start_s: float | None = 
             times = [lo + (hi - lo) * (i + 0.5) / n for i in range(n)]
             blocks.append({"type": "text", "text": f"Video {rel}, duration {duration:.2f}s. Audio is not available to this tool. "
                                                    f"{n} frames from {_stamp(lo)} to {_stamp(hi)}, timestamps from the start of the original video:"})
+            got = []
             for t in times:
                 data = frame_at(path, t)
                 if data is None:
                     blocks.append({"type": "text", "text": f"Frame at {_stamp(t)} could not be extracted."})
                     continue
-                blocks.append({"type": "text", "text": f"Frame at {_stamp(t)}"})
-                blocks.append(_jpeg_block(data))
+                got.append((t, data))
                 summary["frames"].append(round(t, 3))
+            if got:
+                listing = ", ".join(f"#{i + 1} at {_stamp(t)}" for i, (t, _) in enumerate(got))
+                blocks.append({"type": "text", "text": f"One contact sheet, read left to right, top to bottom: {listing}."})
+                blocks.append(_jpeg_block(contact_sheet(got)))
         else:
             blocks.append({"type": "text", "text": f"Image {rel}:"})
             blocks.append(_jpeg_block(_shrink(path.read_bytes())))

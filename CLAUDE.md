@@ -50,6 +50,7 @@ HackerRank Orchestrate December 2026, "Are the Campaigns Working?". Build an age
 ## Git
 
 - `origin` is the fork `Junaid2-7777/hackerrank-orchestrate-december26` and is the only remote. Commit to `main` and `git push origin main`.
+- Commits use the repo-local git identity (`Junaid2-7777`). No `Co-Authored-By` trailers.
 - Never open a pull request. Do not run `gh pr create`. The parent repo is `interviewstreet/hackerrank-orchestrate-december26`, and a PR from this fork would target it.
 - Do not add an `upstream` remote with a push URL.
 - The fork is public. Never commit `log.txt`, traces, `output.csv`, `code.zip`, or `.env`.

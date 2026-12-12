@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import creative, offline
-from .backends import default_model, make_backend, resolve_provider
+from .backends import default_model, error_classes, make_backend, resolve_provider
 from .data import Request, Store
 from .engine import Directives
 from .evidence import build_pack, render_cells, render_pack
@@ -264,8 +264,17 @@ class Planner:
         state = {"final": None, "last": None, "attempts": 0}
         nudged = False
         stop = "max_turns"
+        fatal_errors, soft_errors = error_classes()
         for _ in range(cfg.max_turns):
-            response = self._create(messages)
+            try:
+                response = self._create(messages)
+            except fatal_errors:
+                raise
+            except soft_errors as exc:
+                # Keep what the agent did so far in the trace, then fall back below.
+                trace["steps"].append({"type": "error", "error": f"{type(exc).__name__}: {str(exc)[:500]}"})
+                stop = f"api_error: {type(exc).__name__}"
+                break
             used = self.usage.add(response.model or cfg.model, response.usage)
             for k, v in used.items():
                 trace["usage"][k] = trace["usage"].get(k, 0) + v
