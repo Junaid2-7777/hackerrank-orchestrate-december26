@@ -12,7 +12,7 @@ import re
 
 from .data import Request, Store, _id_key
 from .engine import Directives, block_projection, block_score, build_cells, efficiency, fixed_option_sets, metric_row, plan_booking
-from .metrics import clean, funnel_states, meets, primary_value, visible
+from .metrics import at_limit, clean, funnel_states, meets, primary_value, visible
 from .terms import (FLAG_TAGS, _current_limits, auto_directives, merge, option_cost, option_fits_deadline, requested_deliverables,
                     test_terms)
 
@@ -517,6 +517,13 @@ def checklist(pack: dict) -> list[str]:
         items.append(f"Tie broken only by ID order: {' vs '.join(t['cells'])}. Decide it from the question and the creatives.")
     for tag in dict.fromkeys(f.split(":")[0] for f in pack["auto_terms"]["flags"] if f.startswith(FLAG_TAGS)):
         items.append(f"{tag} (see the parsed terms): inspect what it names and settle it before booking.")
+    edge = [f"{c['ad_id']} @ {c['scope_id']} {c['secondary']['numerator']}/{c['secondary']['denominator']}" for c in pack["cells"]
+            if c["fundable"] and at_limit(req.secondary_operator, req.secondary_limit_pct, c["secondary"]["numerator"], c["secondary"]["denominator"])]
+    if edge:
+        items.append(f"At the limit: {', '.join(edge)} = {req.secondary_limit_pct:g}% exactly. secondary_operator "
+                     f"{req.secondary_operator} includes equality, so {'it meets' if len(edge) == 1 else 'they meet'} the limit and "
+                     f"{'stays' if len(edge) == 1 else 'stay'} fundable. A view in the question of how someone treats the boundary "
+                     "does not change the request's operator: answer it in the rationale.")
     if req.objective == "net_value" and req.outcome_value_usd is None:
         missing = sorted({c["ad_id"] for c in pack["cells"] if c["scope"]["eligible"] == 1 and c["outcome_status"] == "confirmed"
                           and c["primary"]["status"] == "unavailable"}, key=_id_key)

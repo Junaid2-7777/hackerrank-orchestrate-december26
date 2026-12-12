@@ -12,8 +12,12 @@ client wording (limits in words, regions instead of scope IDs).
 The model's directives are checked against the records before they are used
 (`validate_directives`): IDs must belong to the case, a report override must
 name a signed, visible snapshot of that delivery's qualifying event, a unit
-value must be a figure the request states for that ad, and nothing may
-contradict a term parsed from the request.
+value must be a figure the request states for that ad, an exclusion that
+changes the booking must rest on a requirement the records state
+(`exclusion_problem`), and nothing may contradict a term parsed from the
+request. The allocations must then be the booking those directives give, or
+one an exact tie allows (`booking_departure`): leaving a cell out of the
+allocations is an exclusion too.
 
 Problems come in three kinds. Blocking problems (allocations, eligibility,
 caps, budget, directives, unknown comparisons, empty fields) always reject the
@@ -26,17 +30,19 @@ last attempt, when the sentence that names the ID is removed and recorded in
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import re
 
 from . import offline
 from .data import Request, Store, _id_key
-from .engine import Directives, fixed_option_sets, record_cap, single_block_mode
-from .evidence import build_pack, comparison_detail, decision_metrics, money, place, record_detail, standard_refs
-from .metrics import clean, is_operational, outcome_state
-from .terms import (_calendar_date, add_days, option_cost, option_fits_deadline, requested_deliverables,
-                    says_subtract_incentive, stated_unit_values)
+from .engine import (Directives, acceptable_bookings, build_cells, fixed_option_sets, option_set_allocations, plan_booking,
+                     record_cap, single_block_mode)
+from .evidence import build_pack, comparison_detail, decision_metrics, limit_phrase, money, place, record_detail, standard_refs
+from .metrics import at_limit, clean, is_operational, outcome_state
+from .terms import (_calendar_date, add_days, limit_requirements, option_cost, option_fits_deadline, question_requirements,
+                    requested_deliverables, says_subtract_incentive, stated_unit_values)
 
 OUTPUT_COLUMNS = [
     "case_id", "allocations_json", "unallocated_budget_usd", "decision_metrics_json",
@@ -241,6 +247,10 @@ def validate_directives(store: Store, req: Request, pack: dict, dv: Directives) 
             problems.append(f"exclude names {sid}, which is not a scope of {req.case_id}")
         elif sid and (e["ad_id"], sid) not in cell_keys:
             problems.append(f"exclude names {e['ad_id']} in {sid}, where it has no delivery, so it changes nothing")
+        else:
+            why = exclusion_problem(store, req, pack, dv, e)
+            if why:
+                problems.append(why)
     # cap overrides (no longer offered to the model; read for old traces)
     by_cell = {(c["ad_id"], c["scope_id"]): c for c in cells}
     for o in dv.cap_overrides:
@@ -301,6 +311,287 @@ def validate_directives(store: Store, req: Request, pack: dict, dv: Directives) 
             problems.append(f"secondary_overrides gives {did} a denominator of {o['denominator']}, which the question does not "
                             "state; a projected secondary needs the cohort the question fixes")
     return problems
+
+
+# -- exclusions: a fundable cell leaves the booking only for a requirement the records state ----------------------
+
+LIMIT_ID = re.compile(r"\bad-limit_\d+\b")
+CITED_RECORD = re.compile(r"\b(?:ad-limit|video-segment)_\d+\b")
+# Wording that judges the secondary result against its limit. The request's secondary_operator and
+# secondary_limit_pct decide that on exact counts, so a cell they pass is never excluded for it.
+LIMIT_READING = re.compile(r"\bexactly at\b|\b(?:at|on|right at|sits? (?:at|on)|equal to|equals) the (?:limit|floor|ceiling|cap|"
+                           r"threshold|boundary|minimum|maximum)\b|\bboundary\b|\bborderline\b|\boperator\b|\bstrict(?:ly)?\b|"
+                           r"\binclusive\b|\bexclusive\b|\btreat\w*\b[^.]{0,60}\bas (?:a )?(?:rejection|fail\w*|miss\w*)|\bfloor\b|"
+                           r"\bceiling\b|\bthreshold\b|\bcushion\b|\bmargin\b|\bbuffer\b|\bheadroom\b|\btoo close\b", re.I)
+# A creative element: what an exclusion of a cell exactly at the limit has to be about.
+CREATIVE_ELEMENT = re.compile(r"\b(?:video|frames?|footage|image|still|photo|picture|render|copy|caption|headline|cta|button|slot|"
+                              r"segments?|crop|script|pdf|edition|artwork|visual|shot|scene|opening|logo|text|wording|language|"
+                              r"asset|media|creative|device|address|storefront|cover|card|title|label|sku|hero|cut|window|"
+                              r"shows?|visible)\b", re.I)
+# Closures and eligibility: the scopes already apply them through their caps and eligibility.
+CLOSURE = re.compile(r"\bclosed\b|\bnot eligible\b|\bineligible\b|\bno (?:budget|money|room|slots?|appointments?)\b|\bout of\b|"
+                     r"\bstopped\b|\$0\b|\bzero cap\b", re.I)
+GENERIC_METRIC_WORDS = frozenset({"rate", "share", "pct", "percent"})
+
+
+def _plain_words(text) -> list[str]:
+    return re.findall(r"[a-z0-9]+", str(text or "").lower())
+
+
+def quotes(reason: str, text: str, run: int = 5) -> bool:
+    """`reason` repeats `run` consecutive words of `text` (all of it when it is shorter), ignoring case and punctuation."""
+    have = _plain_words(text)
+    if not have:
+        return False
+    said = f" {' '.join(_plain_words(reason))} "
+    n = min(run, len(have))
+    return any(f" {' '.join(have[i:i + n])} " in said for i in range(len(have) - n + 1))
+
+
+def _label(ad_id: str, scope_id: str) -> str:
+    return f"{ad_id} @ {scope_id}"
+
+
+def _booking_text(allocations: list[dict]) -> str:
+    return ", ".join(f"{_label(a['ad_variant_id'], a['scope']['scope_id'])} {money(a['allocation_usd'])}" for a in allocations) or "nothing"
+
+
+def _overlaps(x: dict, e: dict) -> bool:
+    """Two exclusions remove a cell in common: the same ad, and the same scope or no scope on either."""
+    return x["ad_id"] == e["ad_id"] and (not x.get("scope_id") or not e.get("scope_id") or x["scope_id"] == e["scope_id"])
+
+
+def _model_checks(pack: dict, booking: dict) -> tuple[set[str], dict[str, tuple[str, set[str]]]]:
+    """What the parsed terms leave to the model, and what they settle.
+
+    Returns (cells a check leaves open: the variants of a signed handoff no check settled, the cells a placement
+    requirement matches equally, the cells of an exact tie; label -> (why, the limit IDs it rests on), for each cell a
+    parsed term found to pass its requirement). Labels are "ad@scope" as terms.py writes them."""
+    open_, settled = set(), {}
+    for t in pack["auto_terms"]["terms"]:
+        if t["kind"] == "handoff":
+            if not t.get("decided"):
+                open_ |= set(t.get("cells", []))
+            else:
+                for label, v in t.get("verdicts", {}).items():
+                    if v["passes"]:
+                        settled[label] = (f"the signed handoff ({t['source_id']}) is settled from the records: {v['detail']}",
+                                          set(LIMIT_ID.findall(t["source_id"])))
+        elif t["kind"] == "placement":
+            if not t.get("winner"):
+                open_ |= set(t.get("cells", []))
+            else:
+                for label in set(t.get("cells", [])) - set(t.get("excluded", [])):
+                    settled[label] = (f"the question's placement approval ({t['requirement']}) is settled from the catalog: "
+                                      f"{label} matches it best", set())
+    for tie in booking.get("ties", []):
+        open_ |= set(tie["cells"])
+    return open_, settled
+
+
+def _limit_source(cells: list[dict], scope_id: str, reason: str) -> str | None:
+    """The limit in force in that scope that states a requirement on the creative and that `reason` cites by ID or
+    quotes from one of its requirement sentences."""
+    cited = set(LIMIT_ID.findall(reason))
+    for c in cells:
+        if c["scope_id"] != scope_id:
+            continue
+        for lim in c["limits"]:
+            sentences = limit_requirements(lim["reason"]) if lim["state"] == "current" else []
+            if sentences and (lim["limit_id"] in cited or any(quotes(reason, s) for s in sentences)):
+                return lim["limit_id"]
+    return None
+
+
+def _question_source(req: Request, cell: dict, reason: str) -> str | None:
+    """The question sentence worded as a requirement that rules the cell out: one that names its ad and rules it
+    out, or one `reason` quotes (five words in a row) that names no other ad. "Require at least N confirmed outcomes"
+    rules out only a cell with fewer."""
+    for r in question_requirements(req):
+        if r["ad_ids"] and cell["ad_id"] not in r["ad_ids"]:
+            continue
+        if r["rules_out"]:
+            return r["sentence"]
+        if not quotes(reason, r["sentence"]):
+            continue
+        if r["min_outcomes"] is not None and (cell["qualifying_outcomes"] or 0) >= r["min_outcomes"]:
+            continue
+        return r["sentence"]
+    return None
+
+
+def _names_other_metric(reason: str, cell: dict) -> bool:
+    """`reason` is about another metric reported for the cell (a separate audit the question may require), not the
+    request's secondary metric."""
+    low = reason.lower()
+    for x in cell["deliveries"]:
+        for m in x["secondary"].get("other_metrics", []):
+            words = [w for w in m["metric"].split("_") if len(w) >= 3 and w not in GENERIC_METRIC_WORDS]
+            if words and all(w[:5] in low for w in words):
+                return True
+    return False
+
+
+def _repeats_result(reason: str, req: Request, sec: dict) -> bool:
+    """`reason` quotes the cell's own secondary counts or rate, or the limit as a percentage."""
+    if re.search(rf"\b{sec['numerator']}\s*(?:/|of|out of)\s*{sec['denominator']}\b", reason):
+        return True
+    rates = [float(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*%", reason)]
+    return any(abs(v - sec["value"]) < 0.05 or abs(v - req.secondary_limit_pct) < 1e-9 for v in rates)
+
+
+def _limit_reading(req: Request, cell: dict, reason: str) -> bool:
+    """`reason` re-judges a secondary result the request's operator passes: it talks about the limit, the floor, the
+    operator or the boundary, repeats the result, or (for a result exactly at the limit) names no creative element.
+    A reason that cites a limit or a video segment, or names another metric of the cell, is about something else."""
+    sec = cell["secondary"]
+    if not reason or sec["meets_limit"] is not True or sec["numerator"] is None or CITED_RECORD.search(reason):
+        return False
+    if _names_other_metric(reason, cell):
+        return False
+    if LIMIT_READING.search(reason) or _repeats_result(reason, req, sec):
+        return True
+    return at_limit(req.secondary_operator, req.secondary_limit_pct, sec["numerator"], sec["denominator"]) and not CREATIVE_ELEMENT.search(reason)
+
+
+def _short_reason(reason: str) -> str:
+    return reason if len(reason) <= 160 else reason[:157] + "..."
+
+
+def exclusion_problem(store: Store, req: Request, pack: dict, dv: Directives, e: dict) -> str | None:
+    """Why the model's exclusion `e` cannot be applied, or None when it can. `pack` is built with the model's
+    directives `dv`, of which `e` is one.
+
+    An exclusion that changes nothing is accepted: a parsed term already excludes the cell, or the cell gets no money
+    in the booking without `e` (the parsed terms and the model's other directives still applied). One that takes
+    money from a cell must rest on a requirement the records state for that cell:
+
+    - a check the parsed terms leave to the model: a CREATIVE CHECK (the variants of a signed handoff no check
+      settled, a placement requirement the catalog matches equally), an ADDRESS CHECK, or an exact tie
+    - a limit in force in that scope that states a requirement on the creative, cited by ID or quoted
+    - a question sentence worded as a requirement, quoted, or one that names the ad and rules it out
+
+    Never grounds: a phrase that describes an ad, someone's view of a rule, a closure or eligibility fact (the scopes
+    apply those), or the secondary result, which the request's own operator and limit decide on exact counts. A cell a
+    parsed term found to pass its requirement cannot be excluded for it either.
+    """
+    ad, sid, reason = e["ad_id"], e.get("scope_id") or None, " ".join(str(e.get("reason") or "").split())
+    auto_ex = pack["auto_terms"]["directives"].get("exclude", [])
+    if sid and any(x["ad_id"] == ad and x.get("scope_id") == sid for x in auto_ex):
+        return None
+    rest = [x for x in dv.exclude if not _overlaps(x, e)]
+    rest += [x for x in auto_ex if not any(x["ad_id"] == y["ad_id"] and x.get("scope_id") == y.get("scope_id") for y in rest)]
+    without = dataclasses.replace(pack["directives"], exclude=rest)
+    cells = build_cells(store, req, without)
+    booking = plan_booking(req, cells, without)
+    funded = {(a["ad_variant_id"], a["scope"]["scope_id"]): a["allocation_usd"] for a in booking["allocations"]}
+    binding = [c for c in cells if c["ad_id"] == ad and c["scope_id"] == (sid or c["scope_id"])
+               and funded.get((c["ad_id"], c["scope_id"]), 0) > 0]
+    if not binding:
+        return None
+    open_, settled = _model_checks(pack, booking)
+    address_check = any(f.startswith("ADDRESS CHECK:") for f in pack["auto_terms"]["flags"])
+    without_text = _booking_text(booking["allocations"])
+    if len(rest) > len(auto_ex):
+        without_text += " under your other exclusions"
+    quoted =f"\"{_short_reason(reason)}\"" if reason else "no reason"
+    for cell in binding:
+        label, amount = _label(cell["ad_id"], cell["scope_id"]), funded[(cell["ad_id"], cell["scope_id"])]
+        key = f"{cell['ad_id']}@{cell['scope_id']}"
+        whole = "" if sid else f" (it names no scope_id, so it removes {ad} from every scope)"
+        if _limit_reading(req, cell, reason):
+            s = cell["secondary"]
+            return (f"exclude drops {label} for its secondary result ({quoted}), but {s['name']} {s['numerator']}/{s['denominator']} = "
+                    f"{clean(s['value'])}% meets the request's limit (secondary_operator {req.secondary_operator}, "
+                    f"secondary_limit_pct {clean(req.secondary_limit_pct)}: {limit_phrase(req.secondary_operator, req.secondary_limit_pct)}, "
+                    "and a result equal to the limit meets it). The limit is the request's own operator and value; a view of it "
+                    "that the question attributes to someone does not change it, so answer that view in the rationale. Remove "
+                    f"the exclusion (the booking is then {without_text}).")
+        limit_src, question_src = _limit_source(cells, cell["scope_id"], reason), _question_source(req, cell, reason)
+        if key in settled:
+            why, sources = settled[key]
+            if question_src or (limit_src and limit_src not in sources):
+                continue
+            return (f"exclude drops {label}{whole}, which the booking funds with {money(amount)} without it, but {why}; "
+                    "an exclusion cannot overrule a term parsed from the request. Remove it (the booking is then "
+                    f"{without_text}), or cite another requirement that rules the cell out.")
+        if key in open_ or (address_check and cell["scope"]["eligible"] == 1) or limit_src or question_src:
+            continue
+        region = cell["scope"].get("region") or cell["scope"].get("country") or cell["scope_id"]
+        named = sorted({s["region"] for s in pack["scopes"] if s.get("region") and s["region"] != region
+                        and re.search(rf"\b{re.escape(s['region'])}\b", reason, re.I)})
+        if named or CLOSURE.search(reason):
+            scopes = "; ".join(f"{s['scope_id']} ({s['region']}) "
+                               + ("not eligible" if s["eligible"] != 1 else f"cap {money(s['max_spend_usd'])}" if s["max_spend_usd"] is not None else "no cap")
+                               for s in pack["scopes"] if s.get("region") in named)
+            return (f"exclude drops {label} in {place(region)}{whole}, which the booking funds with {money(amount)} without it. Its "
+                    f"reason ({quoted}) is a closure or eligibility fact"
+                    + (f" about {' and '.join(named)}, which the scopes already apply ({scopes})" if named else
+                       ", and the scopes' eligibility and caps already apply those")
+                    + f". Closures need no directive: remove the exclusion (the booking is then {without_text}).")
+        return (f"exclude drops {label}{whole}, which the booking funds with {money(amount)} without it, and its reason ({quoted}) "
+                "is not a requirement the records state: no limit in force in that scope states one it fails, no sentence of "
+                "the question worded as a requirement rules it out, and the parsed terms leave no creative check, address check "
+                "or tie open for it. A phrase that names or describes an ad says which ad the client means; it does not rule out "
+                "the others, and the booking follows the metric table. Remove the exclusion (the booking is then "
+                f"{without_text}), or put the requirement in reason: the limit ID in force, or the question sentence quoted "
+                "word for word, and scope it to that cell.")
+    return None
+
+
+# -- the allocations agree with the booking the directives give ------------------------------------------------
+
+# Flags that say a term was stated but could not be read; the baseline booking is then not the whole story.
+UNSETTLED_FLAG = re.compile(r"could not be read|none is applied|disagree|do not add up|yourself|read the question", re.I)
+
+
+def _per_cell(allocations: list[dict]) -> dict[tuple[str, str], float]:
+    out: dict[tuple[str, str], float] = {}
+    for a in allocations:
+        key = (a["ad_variant_id"], a["scope"]["scope_id"])
+        out[key] = out.get(key, 0.0) + float(a["allocation_usd"])
+    return out
+
+
+def booking_departure(req: Request, pack: dict, allocations: list[dict]) -> str | None:
+    """What separates the allocations from the booking the metric table gives under the parsed terms and the plan's
+    directives (pack["baseline"]), or None when they are that booking or one an exact tie allows instead
+    (engine.acceptable_bookings). Leaving a fundable cell out, cutting it, or funding a lower-ranked cell instead is an
+    exclusion, and goes through a directive the verifier can check."""
+    mine = _per_cell(allocations)
+    options = acceptable_bookings(req, pack["cells"], pack["directives"])
+    for option in options:
+        other = _per_cell(option)
+        if all(abs(mine.get(k, 0.0) - other.get(k, 0.0)) <= EPS for k in set(mine) | set(other)):
+            return None
+    base = _per_cell(options[0])
+    cells = {(c["ad_id"], c["scope_id"]): c for c in pack["cells"]}
+    diffs, at = [], []
+    for k in sorted(set(mine) | set(base), key=lambda k: (_id_key(k[1]), _id_key(k[0]))):
+        got, want = mine.get(k, 0.0), base.get(k, 0.0)
+        if abs(got - want) <= EPS:
+            continue
+        diffs.append(f"{_label(*k)} gets {money(got)} where the booking gives it {money(want)}")
+        s = cells[k]["secondary"] if k in cells else None
+        if want > got and s and s["meets_limit"] and at_limit(req.secondary_operator, req.secondary_limit_pct, s["numerator"], s["denominator"]):
+            at.append(f"{_label(*k)} is at the limit: {s['name']} {s['numerator']}/{s['denominator']} = {clean(s['value'])}% meets "
+                      f"{limit_phrase(req.secondary_operator, req.secondary_limit_pct)}, since a result equal to the limit meets it")
+    if pack["baseline"]["mode"] == "fixed_options":
+        for o in fixed_option_sets(req, pack["cells"], pack["directives"]):
+            num, den = o["secondary_numerator"], o["secondary_denominator"]
+            if (o["feasible"] and _per_cell(option_set_allocations(o)) == base
+                    and at_limit(req.secondary_operator, req.secondary_limit_pct, num, den)):
+                at.append(f"{' + '.join(o['names'])} is at the limit: its combined projected secondary {num}/{den} = "
+                          f"{clean(num / den * 100)}% meets {limit_phrase(req.secondary_operator, req.secondary_limit_pct)}, "
+                          "since a result equal to the limit meets it")
+    ties =" or ".join(_booking_text(o) for o in options[1:])
+    return (f"the allocations depart from the booking the metric table gives under the parsed terms and your directives: "
+            f"{'; '.join(diffs)}. That booking is {_booking_text(options[0])}" + (f" (or, for the exact tie, {ties})" if ties else "")
+            + ". " + "".join(f"{a}. " for a in at)
+            + "A fundable cell is left out or cut, or a lower-ranked one funded instead, only through a directive that says why: "
+            "directives.exclude for a cell that a requirement in a limit in force or a sentence of the question rules out (cite "
+            "the limit ID or quote the sentence), or the directive for a term the question states (min_confirmed_outcomes, "
+            "unit_values, shared_caps). Otherwise book that booking; recompute_plan shows the booking your directives give.")
 
 
 # -- record IDs written in the plan's text ---------------------------------------------------------------
@@ -726,6 +1017,11 @@ def assemble(store: Store, req: Request, submission: dict, drop_bad_refs: bool =
     unallocated = clean(req.budget_usd - spent)
 
     soft: list[str] = []
+    # Checked only against directives that passed: a rejected directive already says what to change. When the request
+    # states a term the parser could not read, the booking is a guide, so a departure is a note, not a rejection.
+    departure = booking_departure(req, pack, allocations) if directives_valid and not p else None
+    if departure:
+        (soft if any(UNSETTLED_FLAG.search(f) for f in pack["auto_terms"]["flags"]) else blocking).append(departure)
     comparisons, p = normalize_comparisons(store, req, pack, submission.get("comparisons"), unallocated, soft)
     blocking += p
     comparisons, auto_added = add_missing_analyzed(store, req, pack, comparisons, unallocated)

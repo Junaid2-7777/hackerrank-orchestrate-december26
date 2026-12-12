@@ -175,38 +175,51 @@ def test_bad_directives_reject_the_submitted_plan(store):
     assert not result["directives_valid"] and all(p.startswith("directives: ") for p in result["blocking"][:2])
 
 
+# case_93: the signed handoff (ad-limit_903, ad-limit_904) clears the dark device hero and says the silver render is not
+# approved, and no check settles which variant is which, so the parsed terms leave it to the model as a CREATIVE CHECK.
+# Excluding ad_215 there is grounded and moves the booking from ad_215 to ad_214.
+GROUNDED = {"exclude": [{"ad_id": "ad_215", "scope_id": "scope_1108",
+                         "reason": "ad-limit_904: a silver-device front-and-back render is not approved for this reservation"}]}
+
+
 def test_recompute_plan_reports_the_applied_directives(store):
-    req = store.requests["case_01"]
+    req = store.requests["case_93"]
     agent = planner(store, [])
     state = {"final": None, "last": None, "attempts": 0}
-    text, is_error, _ = agent._run_tool(req, "recompute_plan", {"directives": {"exclude": ["ad_13"]}}, state)
-    assert not is_error and text.startswith('Applied directives: {"exclude":[{"ad_id":"ad_13"')
-    assert state["carried"] == Directives.from_dict({"exclude": ["ad_13"]}).to_dict()
+    text, is_error, _ = agent._run_tool(req, "recompute_plan", {"directives": GROUNDED}, state)
+    assert not is_error and text.startswith('Applied directives: {"exclude":[{"ad_id":"ad_215"')
+    assert state["carried"] == Directives.from_dict(GROUNDED).to_dict()
+    assert "[{'ad_variant_id': 'ad_214', 'scope': {'scope_id': 'scope_1108'}, 'allocation_usd': 155}]" in text
     text, is_error, _ = agent._run_tool(req, "recompute_plan", {"directives": {"exclude": ["ad_999"]}}, state)
     assert is_error and text.startswith("These directives were not applied")
-    assert excluded(state["carried"]) == ["ad_13"]          # a rejected recompute keeps the last valid directives
-    text, is_error, _ = agent._run_tool(req, "recompute_plan", {"directives": {"exclusions": ["ad_13"]}}, state)
+    assert excluded(state["carried"]) == ["ad_215"]          # a rejected recompute keeps the last valid directives
+    text, is_error, _ = agent._run_tool(req, "recompute_plan", {"directives": {"exclusions": ["ad_215"]}}, state)
     assert is_error and text.startswith("Bad directives:") and "the directive keys are" in text
 
 
-def test_submit_without_directives_carries_the_recompute_directives(store):
-    # case_01: excluding ad_13 moves the booking to ad_12 alone; the plan for that booking omits the directives.
-    req = store.requests["case_01"]
-    alt = offline.submission(store, req, {"exclude": ["ad_13"]})
-    plan = complete_plan(store, "case_01")
+def grounded_plan(store):
+    """case_93's plan for the booking under GROUNDED (ad_214 alone), without a directives key."""
+    req = store.requests["case_93"]
+    alt = offline.submission(store, req, GROUNDED)
+    plan = complete_plan(store, "case_93")
     plan["allocations"] = alt["allocations"]
     plan["rationale"] = alt["rationale"]
     plan["comparisons"] = [c for c in plan["comparisons"] if c["status"] == "proposed"]
-    plan["creative_recommendations"][0]["ad_variant_id"] = plan["creative_recommendations"][0]["source_id"] = "ad_12"
-    plan["comparisons"][0]["varied"] = ["opening of ad_12"]
+    plan["creative_recommendations"][0]["ad_variant_id"] = plan["creative_recommendations"][0]["source_id"] = "ad_214"
+    plan["comparisons"][0]["varied"] = ["opening of ad_214"]
     del plan["directives"]
+    return plan
+
+
+def test_submit_without_directives_carries_the_recompute_directives(store):
+    req = store.requests["case_93"]
     trace = planner(store, [
-        [tool_use("recompute_plan", {"directives": {"exclude": ["ad_13"]}}, 1)],
-        [tool_use("submit_plan", plan, 2)],
+        [tool_use("recompute_plan", {"directives": GROUNDED}, 1)],
+        [tool_use("submit_plan", grounded_plan(store), 2)],
     ]).run_case(req)
     submit = tool_steps(trace)[-1]
     assert trace["mode"] == "agent" and trace["stop"] == "submitted" and not submit["is_error"]
-    assert submit["result"]["directives_from"] == "recompute_plan" and excluded(trace["directives"]) == ["ad_13"]
+    assert submit["result"]["directives_from"] == "recompute_plan" and excluded(trace["directives"]) == ["ad_215"]
 
 
 def test_submit_with_unit_values_from_recompute_is_accepted_first_time(store):
@@ -225,10 +238,10 @@ def test_submit_with_unit_values_from_recompute_is_accepted_first_time(store):
 
 
 def test_an_explicit_empty_directives_object_is_respected(store):
-    req = store.requests["case_01"]
-    plan = complete_plan(store, "case_01")            # the default booking, with "directives": {}
+    req = store.requests["case_93"]
+    plan = complete_plan(store, "case_93")            # the default booking, with "directives": {}
     trace = planner(store, [
-        [tool_use("recompute_plan", {"directives": {"exclude": ["ad_13"]}}, 1)],
+        [tool_use("recompute_plan", {"directives": GROUNDED}, 1)],
         [tool_use("submit_plan", plan, 2)],
     ]).run_case(req)
     submit = tool_steps(trace)[-1]
@@ -237,30 +250,30 @@ def test_an_explicit_empty_directives_object_is_respected(store):
 
 def test_without_directives_a_plan_matching_the_defaults_is_still_accepted(store):
     # The carried directives are tried first; when the plan only fits the default rules, those are used.
-    req = store.requests["case_01"]
-    plan = complete_plan(store, "case_01")
+    req = store.requests["case_93"]
+    plan = complete_plan(store, "case_93")
     del plan["directives"]
     trace = planner(store, [
-        [tool_use("recompute_plan", {"directives": {"exclude": ["ad_13"]}}, 1)],
+        [tool_use("recompute_plan", {"directives": GROUNDED}, 1)],
         [tool_use("submit_plan", plan, 2)],
     ]).run_case(req)
     assert trace["stop"] == "submitted" and trace["directives"]["exclude"] == []
 
 
 def test_the_fallback_books_under_the_last_valid_directives(store):
-    req = store.requests["case_01"]
-    bad = complete_plan(store, "case_01")
+    req = store.requests["case_93"]
+    bad = complete_plan(store, "case_93")
     bad["allocations"][0]["allocation_usd"] = 9999
     trace = planner(store, [
-        [tool_use("recompute_plan", {"directives": {"exclude": ["ad_13"]}}, 1)],
-        [tool_use("submit_plan", {**bad, "directives": {"exclude": ["ad_13"]}}, 2)],
-        [tool_use("submit_plan", {**bad, "directives": {"exclude": ["ad_13"]}}, 3)],
-        [tool_use("submit_plan", {**bad, "directives": {"exclude": ["ad_13"]}}, 4)],
+        [tool_use("recompute_plan", {"directives": GROUNDED}, 1)],
+        [tool_use("submit_plan", {**bad, "directives": GROUNDED}, 2)],
+        [tool_use("submit_plan", {**bad, "directives": GROUNDED}, 3)],
+        [tool_use("submit_plan", {**bad, "directives": GROUNDED}, 4)],
     ]).run_case(req)
     assert trace["mode"] == "agent_fallback" and trace["problems"] == []
-    assert excluded(trace["directives"]) == ["ad_13"] and excluded(trace["salvaged"]["directives"]) == ["ad_13"]
-    booked_ads = {a["ad_variant_id"] for a in json.loads(trace["row"]["allocations_json"])}
-    assert "ad_13" not in booked_ads
+    assert excluded(trace["directives"]) == ["ad_215"] and excluded(trace["salvaged"]["directives"]) == ["ad_215"]
+    assert json.loads(trace["row"]["allocations_json"]) == [
+        {"ad_variant_id": "ad_214", "scope": {"scope_id": "scope_1108"}, "allocation_usd": 155}]
 
 
 # ---- P5: checklist, nudge, repairable and prose problems, salvage -----------------------------------------

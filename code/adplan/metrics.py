@@ -36,6 +36,13 @@ def meets(operator: str, limit_pct: float, numerator: int, denominator: int) -> 
     return OPS[operator](numerator * 100.0, limit_pct * denominator)
 
 
+def at_limit(operator: str, limit_pct: float, numerator: int | None, denominator: int | None) -> bool:
+    """The result equals the limit exactly (on counts), which meets an inclusive "<=" or ">=" limit."""
+    if operator not in ("<=", ">=") or numerator is None or not denominator:
+        return False
+    return abs(numerator * 100.0 - limit_pct * denominator) < 1e-9
+
+
 def visible(rows: list[dict], as_of: str, id_field: str = "report_id") -> list[dict]:
     return sorted((r for r in rows if r["reported_on"] <= as_of), key=lambda r: (r["reported_on"], _id_key(r[id_field])))
 

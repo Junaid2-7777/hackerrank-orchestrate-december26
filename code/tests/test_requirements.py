@@ -254,8 +254,9 @@ def test_block_is_booked_whole_or_not_at_all(store):
     split = assemble(store, req, plan([("ad_42", "scope_336", 71), ("ad_41", "scope_336", 89)]))
     assert any("at most one complete block" in p for p in split["problems"]), split["problems"]
     assert assemble(store, req, plan([("ad_41", "scope_336", 150)]))["problems"] == []
-    # The smaller block is a legal choice, just not the best one.
-    assert assemble(store, req, plan([("ad_42", "scope_336", 71)]))["problems"] == []
+    # The smaller block breaks no hard constraint, but it is not the booking: the larger block projects more outcomes.
+    smaller = assemble(store, req, plan([("ad_42", "scope_336", 71)]))["problems"]
+    assert len(smaller) == 1 and "depart from the booking" in smaller[0] and "That booking is ad_41 @ scope_336 $150" in smaller[0]
     cells = render_cells(pack)
     assert "BLOCK $150 all-or-nothing, projected 11" in cells and "BLOCK $71 all-or-nothing, projected 7" in cells
 
@@ -278,7 +279,12 @@ def test_fixed_options_are_booked_exactly_as_offered(store):
     pair = assemble(store, req, plan([("ad_13", "scope_293", 60), ("ad_12", "scope_294", 60)]))
     assert any("over the 12% per-market cap" in p for p in pair["problems"]), pair["problems"]
     assert assemble(store, req, plan([("ad_13", "scope_293", 42), ("ad_12", "scope_294", 58)]))["problems"] == []
-    assert assemble(store, req, plan([]))["problems"] == []
+    # Booking nothing, or a feasible set that projects less than the best one, leaves the booking without a directive.
+    (empty,) = assemble(store, req, plan([]))["problems"]
+    assert "depart from the booking" in empty and "That booking is ad_13 @ scope_293 $42, ad_12 @ scope_294 $58" in empty
+    worse = assemble(store, store.requests["case_293"], plan([("ad_13", "scope_291", 42), ("ad_12", "scope_292", 58)]))["problems"]
+    assert len(worse) == 1 and "That booking is ad_13 @ scope_291 $60, ad_12 @ scope_292 $60" in worse[0], worse
+    assert "combined projected secondary 4/40 = 10% meets at or below 10%" in worse[0]
     seattle = assemble(store, store.requests["case_293"], plan([("ad_13", "scope_291", 60)]))
     assert any("misses the <= 10% limit" in p for p in seattle["problems"]), seattle["problems"]
     text = render_pack(build_pack(store, store.requests["case_293"]))

@@ -16,7 +16,7 @@ These hold unless the question states a different rule.
 
 1. Evidence cutoff. Base today's booking on what was reported by as_of. A pending result cannot support funding, even if it would settle before the decision deadline. When several snapshots of the same count exist, the latest signed or reconciled snapshot at the cutoff governs. An operational dashboard export, a planning attribution, or a placeholder never replaces the signed qualifying count, even when it is newer.
 2. Eligibility. Fund only scopes marked ELIGIBLE, and only an ad that has delivery evidence in that scope.
-3. Proof. A cell (one ad in one scope) is fundable only when its qualifying outcome is confirmed, its primary metric has a usable value, and its secondary metric is confirmed and meets the limit. A zero settled outcome count gives no usable cost per outcome. An ad that wins on the primary metric but misses the secondary limit is not funded.
+3. Proof. A cell (one ad in one scope) is fundable only when its qualifying outcome is confirmed, its primary metric has a usable value, and its secondary metric is confirmed and meets the limit. A zero settled outcome count gives no usable cost per outcome. An ad that wins on the primary metric but misses the secondary limit is not funded. The limit is the request's secondary_operator and secondary_limit_pct, compared on exact counts: a result equal to the limit meets both <= and >=.
 4. Caps. Each cell is capped by its scope cap and by the ad limit in force. The limit in force is the one marked current. Superseded limits and future limits (effective after the cutoff) do not apply today. A limit's reason text can carry conditions: a creative or slot requirement, an indivisible block price, finance terms, a note that capacity cannot be transferred. Read every current limit's reason.
 5. Booking order. Rank fundable cells by the objective (lowest cost per outcome, highest net value per historical dollar, most confirmed outcomes per historical dollar) and book the best first, up to its cap, then the next, until the budget or the caps run out. A second ad is booked in the same scope only when an ad limit stops the leader short of the scope cap.
 6. Leave money unallocated when no fundable cell can take it. Say why.
@@ -31,12 +31,12 @@ Read every sentence of the question, including account notes. Typical terms and 
 - A minimum number of confirmed outcomes before funding: directives.min_confirmed_outcomes.
 - A cap shared by several ads: directives.shared_caps, using the cap that is in force at the cutoff.
 - A snapshot the question tells you to use or ignore: directives.report_overrides (delivery_id to outcome report_id). An operational export, a snapshot reported after the cutoff, or an older snapshot the question does not name is rejected.
-- A creative that fails a current slot or inventory requirement, or any ad the question rules out: directives.exclude with the reason.
+- A creative that fails a requirement on what may run, stated by a limit in force (cite its limit ID) or by a sentence of the question worded as a requirement (quote it), or a cell the parsed terms leave to you under CREATIVE CHECK, ADDRESS CHECK or a TIE: directives.exclude for that cell, with its scope_id and the requirement in reason. Nothing else removes a fundable cell, and an exclusion that changes the booking without such a source is rejected. A phrase that names or describes an ad ("the pickup ad", "the newer version") says which ad the client means and rules out nothing. A view of a rule that the question attributes to someone (a reviewer, finance, a lead, a dashboard) is context to answer in the rationale, never a reason to exclude a cell that meets the request's limit. Closed or ineligible regions are already applied by the scopes' caps and eligibility.
 - Indivisible blocks, full-budget reservations, "at most one", "no partial": work out each option with calculate exactly as the question prescribes (including its rounding), pick per the stated rule, and submit that allocation directly. If no option qualifies, allocate nothing.
 - A reference delivery or a past report offered as a benchmark: judge whether its goal, audience, window and measured event match the client's qualifying outcome before using it. Clicks, sessions and dashboard counts are not qualifying outcomes.
 - A conditional instruction ("recommend a test only if ...", "if needed, propose ..."): check the condition against the records and follow the branch that applies. Say which branch applied.
 
-After setting directives, call recompute_plan to see the resulting table and booking; its answer starts with the directives it applied. submit_plan does not remember recompute_plan: repeat every directive you rely on in submit_plan's directives, or send {} when you need none. Your submitted allocations must agree with the directives you submit. A directive that names a record outside the case, or contradicts a term the pack lists as parsed from the request, is rejected.
+After setting directives, call recompute_plan to see the resulting table and booking; its answer starts with the directives it applied. submit_plan does not remember recompute_plan: repeat every directive you rely on in submit_plan's directives, or send {} when you need none. Your submitted allocations must be the booking your submitted directives give, as recompute_plan shows it (either cell of an exact tie); a departure no directive explains is rejected. A directive that names a record outside the case, or contradicts a term the pack lists as parsed from the request, is rejected.
 
 # Creatives
 
@@ -69,6 +69,7 @@ def user_prompt(req, pack_text: str, checklist: list[str] | None = None) -> str:
     value = "not given" if req.outcome_value_usd is None else f"${req.outcome_value_usd:g}"
     incentive = "not given" if req.incentive_cost_usd is None else f"${req.incentive_cost_usd:g}"
     todo = ("\n\n# Checklist for this request\n\n" + "\n".join(checklist)) if checklist else ""
+    equal = " (a result equal to the limit meets it)" if req.secondary_operator in ("<=", ">=") else ""
     return f"""# Request {req.case_id}
 
 campaign_id: {req.campaign_id}
@@ -79,7 +80,9 @@ objective: {req.objective}
 success_event: {req.success_event}
 outcome_value_usd: {value}
 incentive_cost_usd: {incentive}
-secondary metric: {req.secondary_metric} must be {req.secondary_operator} {req.secondary_limit_pct:g}%
+secondary_metric: {req.secondary_metric}
+secondary_operator: {req.secondary_operator}{equal}
+secondary_limit_pct: {req.secondary_limit_pct:g}
 
 Question:
 {req.question}

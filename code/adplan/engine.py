@@ -457,8 +457,7 @@ def plan_booking(req: Request, cells: list[dict], directives: Directives | None 
         return _book_fixed_options(req, cells, dv)
     if single_block_mode(req, cells):
         return _book_single_block(req, cells, dv)
-    ranked = sorted((c for c in cells if c["fundable"]),
-                    key=lambda c: (-efficiency(req, c), _id_key(c["scope_id"]), _id_key(c["ad_id"])))
+    ranked = _ranked(req, cells)
     allocations = _greedy(req, ranked, dv)
     return {"mode": "greedy", "allocations": allocations, "ties": _greedy_ties(req, ranked, dv, allocations)}
 
@@ -496,6 +495,47 @@ def _greedy(req: Request, ranked: list[dict], dv: Directives) -> list[dict]:
         for i in groups:
             shared_left[i] -= amount
     return allocations
+
+
+def _ranked(req: Request, cells: list[dict]) -> list[dict]:
+    return sorted((c for c in cells if c["fundable"]), key=lambda c: (-efficiency(req, c), _id_key(c["scope_id"]), _id_key(c["ad_id"])))
+
+
+def acceptable_bookings(req: Request, cells: list[dict], directives: Directives | None = None) -> list[list[dict]]:
+    """The booking `plan_booking` gives, then every booking an exact tie allows instead: the same rules with one run of
+    equally ranked cells taken in another order (greedy), another of the equally projected blocks (single block), or
+    another of the equally projected option sets (fixed options). The ID order picked the first; any of them follows
+    the records, so a plan may book any of them."""
+    dv = directives or Directives()
+    base = plan_booking(req, cells, dv)
+    out = [base["allocations"]]
+    if base["ties"]:
+        if base["mode"] == "fixed_options":
+            scored = [(s, o) for o in fixed_option_sets(req, cells, dv) if o["feasible"]
+                      for s in [_option_score(req, o, dv)] if s is not None]
+            best = max(s for s, _ in scored)
+            out += [option_set_allocations(o) for s, o in scored if abs(s - best) < TIE_TOLERANCE]
+        elif base["mode"] == "single_block":
+            by_label = {_label(c["ad_id"], c["scope_id"]): c for c in cells}
+            out += [[{"ad_variant_id": c["ad_id"], "scope": {"scope_id": c["scope_id"]}, "allocation_usd": clean(c["block_usd"])}]
+                    for tie in base["ties"] for c in (by_label[label] for label in tie["cells"])]
+        else:
+            ranked = _ranked(req, cells)
+            effs = [efficiency(req, c) for c in ranked]
+            i = 0
+            while i < len(ranked):
+                j = i + 1
+                while j < len(ranked) and abs(effs[j] - effs[i]) < TIE_TOLERANCE:
+                    j += 1
+                if j - i > 1:
+                    run = ranked[i:j]
+                    orders = itertools.permutations(run) if len(run) <= 4 else [run[::-1]]
+                    out += [_greedy(req, ranked[:i] + list(order) + ranked[j:], dv) for order in orders]
+                i = j
+    unique: dict[tuple, list[dict]] = {}
+    for allocations in out:
+        unique.setdefault(tuple(_alloc_key(allocations)), allocations)
+    return list(unique.values())
 
 
 def _tie(req: Request, tied: list[dict], value, allocations: list[dict]) -> dict:

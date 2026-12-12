@@ -414,6 +414,7 @@ def _handoffs(store: Store, req: Request, auto: AutoTerms, limits: list[dict], c
         covered_keys = {(l["ad_id"], l["scope_id"]) for l in lims}
         covered = [c for c in cells if c["fundable"] and (c["ad_id"], c["scope_id"]) in covered_keys]
         sources = ", ".join(sorted({l["limit_id"] for l in lims}, key=_id_key))
+        labels = [_label(c["ad_id"], c["scope_id"]) for c in covered]
         decided = None
         for check in HANDOFF_CHECKS:
             verdicts = check(store, req, requirement, covered) if len(covered) > 1 else None
@@ -424,13 +425,14 @@ def _handoffs(store: Store, req: Request, auto: AutoTerms, limits: list[dict], c
             names = " and ".join(_label(c["ad_id"], c["scope_id"]) for c in covered) or "the variants"
             auto.flags.append(f"CREATIVE CHECK REQUIRED: the signed handoff ({sources}) clears one variant for this requirement: "
                               f"{requirement} Inspect {names} before booking; the baseline ranks them by the metric table only.")
-            auto.terms.append({"kind": "handoff", "requirement": requirement, "decided": False, "source_id": sources})
+            auto.terms.append({"kind": "handoff", "requirement": requirement, "decided": False, "cells": labels,
+                               "source_id": sources})
             continue
         for label, (ok, detail) in decided.items():
             if not ok:
                 ad_id, scope_id = label.split("@")
                 _exclude(auto, ad_id, scope_id, f"handoff requirement ({sources}): {detail}")
-        auto.terms.append({"kind": "handoff", "requirement": requirement, "decided": True, "source_id": sources,
+        auto.terms.append({"kind": "handoff", "requirement": requirement, "decided": True, "cells": labels, "source_id": sources,
                            "verdicts": {label: {"passes": ok, "detail": detail} for label, (ok, detail) in decided.items()}})
 
 
@@ -685,6 +687,62 @@ def stated_unit_values(store: Store, req: Request, ad_id: str) -> set[float]:
             if after and after[0] == ad_id:
                 found.add(_amount(m.group(1)))
     return found
+
+
+# -- requirements that can rule a cell out ---------------------------------------------------------------------
+# verify.validate_directives accepts a model exclusion that changes the booking only when it rests on one of these, or
+# on a check the parsed terms leave to the model (a CREATIVE CHECK, an ADDRESS CHECK, a tie).
+
+# A sentence of a limit's reason that states what may run: requirement wording, and not a sentence about money,
+# capacity, dates, test terms or the package boilerplate every handoff repeats.
+LIMIT_REQUIREMENT = re.compile(r"\b(?:requires?|required|needs?|must|only|cleared|approved|excluded|reserved|cannot|can't|"
+                               r"not (?:approved|cleared|accepted|in this booking|the accepted)|does not satisfy|"
+                               r"outside (?:the|this|its)|insufficient|do not|keep|show|use|uses|start on|no other|no alternate|"
+                               r"accepts? exactly)\b", re.I)
+NOT_A_LIMIT_REQUIREMENT = re.compile(r"\$|\bcapacity\b|\bceiling\b|\bterms\b|\bdates?\b|\bday zero\b|\bdays\b|\bper arm\b|\bfee\b|"
+                                     r"\bcontribution\b|\bbudget\b|\bpending\b|\btransferr?ed\b|\boperations approval\b|"
+                                     r"\bpackage uses the delivered ad\b", re.I)
+# A sentence of the question worded as a requirement on what may run.
+QUESTION_REQUIREMENT = re.compile(r"\brequires?\b|\brequired\b|\bmust\b|\b(?:is|are) (?:the only )?(?:approved|cleared|excluded)\b|"
+                                  r"\bnot (?:approved|cleared|eligible)\b|\bcan use\b|\bno (?:other|alternate)\b|\bonly if\b|"
+                                  r"\bcannot (?:run|use|ship|be (?:used|funded|booked|shown))\b|"
+                                  r"\b(?:do not|don't|never) (?:fund|book|use|run|ship)\b|\bexclude\b|\brule[sd]? out\b", re.I)
+# Sentences that read like requirements but filter no creative: counting rules, the secondary limit restated, test
+# prices and designs, money that must be committed, what the answer must say, and questions.
+NOT_A_FILTER = re.compile(r"^(?:Count|Credit|Give the ad credit|Billing will credit)\b|\bcounts?\b[^.]*\bonly\b|\bonly\b[^.]*\bcounts?\b|"
+                          r"\$\d|\brate\b[^.]*%|%[^.]*\blimit\b|\bat (?:least|most) \d+(?:\.\d+)?%|"
+                          r"\btests?\b|\bcomparison\b|\ba/b\b|\bexperiment\b|\bmust (?:commit|reserve|book|spend|fund)\b|"
+                          r"^(?:Say|Check|Explain|Tell|State|Give|Find|Identify|Describe|Summarize|Report|Decide)\b|\?\s*$", re.I)
+# Ruling-out wording for a sentence that names the ad itself.
+RULES_OUT = re.compile(r"\b(?:do not|don't|never) (?:fund|book|use|run)\b|\bexclude\b|\brule[sd]? out\b|\bnot (?:approved|cleared|eligible)\b|"
+                       r"\bmust not\b|\bcannot (?:run|be (?:used|funded|booked))\b", re.I)
+MIN_OUTCOMES = re.compile(r"\bRequire at least (\d+) confirmed outcomes\b", re.I)
+# Question templates a parsed term already applies; quoting one grounds no further exclusion.
+PARSED_SENTENCES = (PLACEMENT_APPROVAL, SHARED_CAP_COVERS, SHARED_CAP_DATED, QUESTION_UNIT_VALUES, SINGLE_BLOCK_QUESTION,
+                    re.compile(re.escape(WORST_CASE)), re.compile(re.escape(NOT_PRORATED)), re.compile(re.escape(FIXED_OPTIONS)))
+
+
+def limit_requirements(reason: str | None) -> list[str]:
+    """The sentences of a limit's reason that state a requirement on the creative ("The white SKU display is the only
+    approved presentation for this placement."), not its money, capacity, dates or boilerplate."""
+    return [s for s in re.split(r"(?<=\.)\s+", reason or "")
+            if LIMIT_REQUIREMENT.search(s) and not NOT_A_LIMIT_REQUIREMENT.search(s)]
+
+
+def question_requirements(req: Request) -> list[dict]:
+    """The question's sentences worded as a requirement on what may run, that no parsed term already applies.
+
+    Each is {"sentence", "ad_ids": the ads it names (it applies to those only), "rules_out": it names an ad and rules
+    it out, "min_outcomes": N for "Require at least N confirmed outcomes"}."""
+    out = []
+    for s in question_sentences(req.question):
+        if not QUESTION_REQUIREMENT.search(s) or NOT_A_FILTER.search(s) or any(p.search(s) for p in PARSED_SENTENCES):
+            continue
+        ads = list(dict.fromkeys(AD_TOKEN.findall(s)))
+        m = MIN_OUTCOMES.search(s)
+        out.append({"sentence": s, "ad_ids": ads, "rules_out": bool(ads and RULES_OUT.search(s)),
+                    "min_outcomes": int(m.group(1)) if m else None})
+    return out
 
 
 def says_subtract_incentive(store: Store, req: Request) -> bool:
