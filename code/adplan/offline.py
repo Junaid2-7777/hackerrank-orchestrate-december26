@@ -69,8 +69,9 @@ def submission(store: Store, req: Request) -> dict:
             primary = f"{money(p['value'])} net value on {money(c['spend_usd'])} of spend"
         else:
             primary = f"{c['qualifying_outcomes']} confirmed outcomes on {money(c['spend_usd'])} of spend"
+        projected = " projected (worst case)" if s["status"] == "projected" else ""
         parts.append(f"Fund {a['ad_variant_id']} in {region} with {money(a['allocation_usd'])}: {primary}, "
-                     f"{clean(s['value'])}% against the {s['operator']} {clean(s['limit'])}% limit.")
+                     f"{clean(s['value'])}%{projected} against the {s['operator']} {clean(s['limit'])}% limit.")
     blocked = [c for c in pack["cells"] if c["scope"]["eligible"] == 1 and not c["fundable"]]
     if blocked:
         reasons = "; ".join(f"{c['ad_id']} @ {c['scope_id']} ({', '.join(c['blockers'])})" for c in blocked[:4])
@@ -78,7 +79,12 @@ def submission(store: Store, req: Request) -> dict:
     if not allocations:
         parts.insert(0, "No placement has a confirmed result that meets the secondary limit within an open cap, so nothing is booked.")
     left = pack["baseline"]["unallocated_budget_usd"]
-    if left:
+    mode = pack["baseline"]["mode"]
+    if left and mode == "single_block":
+        parts.append(f"{money(left)} stays unallocated because the booking is one indivisible block at its signed price.")
+    elif left and mode == "fixed_options":
+        parts.append(f"{money(left)} stays unallocated because the booking options are fixed and cannot be prorated.")
+    elif left:
         parts.append(f"{money(left)} stays unallocated because the remaining caps or evidence do not support more spend.")
     return {"directives": {}, "allocations": [{"ad_variant_id": a["ad_variant_id"], "scope_id": a["scope"]["scope_id"],
                                                "allocation_usd": a["allocation_usd"]} for a in allocations],

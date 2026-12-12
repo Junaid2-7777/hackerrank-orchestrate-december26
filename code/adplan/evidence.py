@@ -10,9 +10,9 @@ from __future__ import annotations
 import datetime as dt
 
 from .data import Request, Store, _id_key
-from .engine import Directives, allocate, build_cells, efficiency, metric_row
+from .engine import Directives, block_projection, build_cells, efficiency, fixed_option_sets, metric_row, plan_booking
 from .metrics import clean, funnel_states, meets, primary_value, visible
-from .terms import auto_directives, merge
+from .terms import FLAG_TAGS, auto_directives, merge
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -107,7 +107,8 @@ def build_pack(store: Store, req: Request, directives: Directives | None = None)
     auto = auto_directives(store, req)
     dv, replaced = merge(auto, directives or Directives())
     cells = build_cells(store, req, dv)
-    allocations = allocate(req, cells, dv)
+    booking = plan_booking(req, cells, dv)
+    allocations = booking["allocations"]
     scopes = store.case_scopes(req.case_id)
     case_ads = sorted({c["ad_id"] for c in cells}, key=_id_key)
     brief = store.briefs.get(req.campaign_id, {"path": None, "text": ""})
@@ -152,7 +153,9 @@ def build_pack(store: Store, req: Request, directives: Directives | None = None)
         "comparisons": build_comparisons(store, req, dv),
         "ads": [store.ads[a] for a in case_ads],
         "peers": peers,
-        "baseline": {"allocations": allocations, "unallocated_budget_usd": clean(req.budget_usd - spent)},
+        # "ties": runs of equally ranked cells the booking separated by ID order alone (see engine.plan_booking).
+        "baseline": {"allocations": allocations, "unallocated_budget_usd": clean(req.budget_usd - spent),
+                     "mode": booking["mode"], "ties": booking["ties"]},
     }
 
 
@@ -177,12 +180,21 @@ def render_cells(pack: dict) -> str:
     for c in ranked:
         p, s = c["primary"], c["secondary"]
         cap = "none" if c["cap_usd"] == float("inf") else money(c["cap_usd"])
-        sec = f"{clean(s['value'])}% ({s['numerator']}/{s['denominator']})" if s["status"] == "confirmed" else s["status"]
+        if s["status"] == "confirmed":
+            sec = f"{clean(s['value'])}% ({s['numerator']}/{s['denominator']})"
+        elif s["status"] == "projected":
+            sec = f"projected {clean(s['value'])}% ({s['numerator']}/{s['denominator']}, {s.get('override')})"
+        else:
+            sec = s["status"]
         verdict = "FUNDABLE" if c["fundable"] else "NOT FUNDABLE: " + "; ".join(c["blockers"])
+        block = ""
+        if c.get("block_usd") is not None:
+            projected = block_projection(c)
+            block = f" | BLOCK {money(c['block_usd'])} all-or-nothing, projected {'n/a' if projected is None else projected}"
         lines.append(
             f"{c['ad_id']} @ {c['scope_id']}: spend {money(c['spend_usd'])}, outcomes {c['qualifying_outcomes']} ({c['outcome_status']}), "
             f"{p['name']}={clean(p['value'])} ({p['status']}), {s['name']}={sec} limit {s['operator']} {clean(s['limit'])}% "
-            f"meets={s['meets_limit']}, cell cap {cap} from {c['cap_sources'] or 'nothing'} -> {verdict}"
+            f"meets={s['meets_limit']}, cell cap {cap} from {c['cap_sources'] or 'nothing'} -> {verdict}{block}"
         )
     return "\n".join(lines)
 
@@ -221,9 +233,78 @@ def render_terms(pack: dict) -> list[str]:
             before = ", stated before the per-order incentive" if t["before_incentive"] else ""
             lines.append(f"- Contribution for {t['ad_id']} @ {t['scope_id']}: {money(t['unit_value'])} per qualifying outcome "
                          f"({t['source_id']}, in force{before}); {_incentive_phrase(pack)}.")
-    lines += [f"- CHECK: {f}" for f in auto["flags"]]
+        elif t["kind"] == "cross_check":
+            lines.append(f"- {t['ad_id']} @ {t['scope_id']} is excluded: its limit in force ({t['source_id']}) opens \"Cross-check this "
+                         "unit against the same placement sign-off\", which marks the unit that fails that sign-off.")
+        elif t["kind"] == "placement" and t["winner"]:
+            lines.append(f"- Placement approval requires the shipped creative to use {t['requirement']} (question): "
+                         f"{t['winner']} matches it best in its copy, CTA and file name ({', '.join(t['matched'])}), so "
+                         f"{', '.join(t['excluded'])} {'is' if len(t['excluded']) == 1 else 'are'} excluded.")
+        elif t["kind"] == "handoff" and t["decided"]:
+            verdicts = "; ".join(f"{label} {'passes' if v['passes'] else 'is excluded'}: {v['detail']}" for label, v in t["verdicts"].items())
+            lines.append(f"- Signed handoff ({t['source_id']}): {t['requirement']} Settled from the records: {verdicts}.")
+        elif t["kind"] == "single_block":
+            lines.append("- Book at most one complete block at its signed amount (question). A block projects its price over the "
+                         "cell's historical spend times its confirmed outcomes, rounded down; the baseline books the single block "
+                         "with the best projection, at exactly its price.")
+        elif t["kind"] == "fixed_options":
+            lines += _fixed_option_lines(pack)
+        elif t["kind"] == "worst_case_secondary":
+            pct = clean(t["numerator"] / t["denominator"] * 100)
+            best = clean(t["best_numerator"] / t["denominator"] * 100)
+            verdict = "meets" if t["meets_limit"] else "misses"
+            lines.append(f"- Worst-case secondary for {t['ad_id']} @ {t['scope_id']} ({t['delivery_id']}, {t['report_id']} pending): "
+                         f"{t['numerator']}/{t['denominator']} = {pct}% (best case {t['best_numerator']}/{t['denominator']} = {best}%), "
+                         f"which {verdict} the {_limit_text(pack)} limit. Applied as a projected secondary. Source: {t['source_id']} question.")
+    lines += [f"- {f}" if f.startswith(FLAG_TAGS) else f"- CHECK: {f}" for f in auto["flags"]]
     lines += [f"- Your directive was replaced: {r}." for r in auto["replaced"]]
     return lines
+
+
+def _limit_text(pack: dict) -> str:
+    req: Request = pack["request"]
+    return f"{req.secondary_operator} {clean(req.secondary_limit_pct)}%"
+
+
+def _fixed_option_lines(pack: dict) -> list[str]:
+    """The fixed options as offered, then every purchasable set with its projection and whether it is feasible."""
+    fo = pack["directives"].fixed_options
+    offered = []
+    for o in fo["options"]:
+        parts = " + ".join(f"{l['ad_id']} @ {l['scope_id']} {money(l['allocation_usd'])}" for l in o["lines"])
+        outcomes = sum(l["outcomes"] for l in o["lines"])
+        num = sum(l["secondary_numerator"] for l in o["lines"])
+        den = sum(l["secondary_denominator"] for l in o["lines"])
+        offered.append(f"{o['name']} = {parts}, {outcomes} projected outcomes, secondary {num}/{den}")
+    cap = f"; every funded market must also stay at or below {clean(fo['market_cap_pct'])}%" if fo.get("market_cap_pct") is not None else ""
+    lines = [f"- Fixed booking options (question; bought whole, each at most once, never prorated; options that share a line "
+             f"do not combine{cap}): " + "; ".join(offered) + "."]
+    booked = sorted((a["ad_variant_id"], a["scope"]["scope_id"], clean(a["allocation_usd"])) for a in pack["baseline"]["allocations"])
+    for s in fixed_option_sets(pack["request"], pack["cells"], pack["directives"]):
+        rate = f"{clean(s['secondary_numerator'] / s['secondary_denominator'] * 100)}%" if s["secondary_denominator"] else "n/a"
+        mine = sorted((l["ad_id"], l["scope_id"], clean(l["allocation_usd"])) for l in s["lines"])
+        verdict = "feasible" if s["feasible"] else "not feasible: " + "; ".join(s["why_not"])
+        tag = " <- baseline" if pack["baseline"]["mode"] == "fixed_options" and mine == booked else ""
+        lines.append(f"  {' + '.join(s['names'])}: {money(s['spend_usd'])}, {s['outcomes']} projected outcomes, secondary "
+                     f"{s['secondary_numerator']}/{s['secondary_denominator']} = {rate} -> {verdict}{tag}")
+    return lines
+
+
+def render_ties(pack: dict) -> list[str]:
+    """One line per tie the baseline broke by ID order alone."""
+    lines = []
+    for t in pack["baseline"].get("ties", []):
+        booked = " and ".join(t["booked"]) or "neither"
+        lines.append(f"TIE broken by id order only: {' vs '.join(t['cells'])} (equal {words(t['metric'])} {t['value']}); the baseline "
+                     f"books {booked} only because of the id order. Decide from the creative requirement.")
+    return lines
+
+
+BOOKING_RULES = {
+    "greedy": "greedy: best fundable cell first, within caps and budget",
+    "single_block": "one complete block: the block with the best rounded-down projection, at exactly its signed price",
+    "fixed_options": "fixed options: the feasible option set with the best projection, exactly as offered",
+}
 
 
 def render_pack(pack: dict) -> str:
@@ -331,9 +412,12 @@ def render_pack(pack: dict) -> str:
                 out.append(f"    secondary {r['report_id']} {r['metric']} = {r['numerator']}/{r['denominator']} over {r['window_days']} days")
 
     base = pack["baseline"]
-    rules = "the default rules and the parsed terms" if pack["auto_terms"]["terms"] else "the default rules"
-    out.append(f"\n## Baseline booking from {rules} (greedy: best fundable cell first, within caps and budget)")
+    # A placement or handoff requirement that no check settled is only a flag; it does not change the booking.
+    applied = [t for t in pack["auto_terms"]["terms"] if t["kind"] not in ("placement", "handoff") or t.get("winner") or t.get("decided")]
+    rules = "the default rules and the parsed terms" if applied else "the default rules"
+    out.append(f"\n## Baseline booking from {rules} ({BOOKING_RULES[base['mode']]})")
     out.append(f"allocations: {base['allocations']}; unallocated {money(base['unallocated_budget_usd'])}")
+    out.extend(render_ties(pack))
     return "\n".join(out)
 
 
@@ -377,6 +461,9 @@ def standard_refs(pack: dict, allocations: list[dict]) -> list[dict]:
                 if s["report_id"]:
                     if s["status"] == "confirmed":
                         detail = f"{metric} was {s['numerator']} of {s['denominator']} over {s['window_days']} days for {c['ad_id']}."
+                    elif s["status"] == "projected":
+                        detail = (f"{metric} is pending for {c['ad_id']} (expected {month_day(s['settles_on'])}); "
+                                  f"projected at {s['numerator']} of {s['denominator']}, the {s['override']}.")
                     elif s["status"] == "pending":
                         detail = f"{metric} is pending for {c['ad_id']}. Expected {month_day(s['settles_on'])}."
                     else:

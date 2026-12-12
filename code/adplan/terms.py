@@ -9,6 +9,13 @@ Parsed today:
 - a shared cap on two ads, keeping the amount in force at the cutoff (latest effective date on or before as_of)
 - per-ad contribution terms published in the question, when they are effective by the cutoff
 - a contribution per qualifying order written into a limit in force
+- creative requirements: a limit in force marked as a cross-check decoy, the question's placement approval
+  (matched against the catalog copy, CTA and file names), and three checks of a signed trafficking handoff
+  (maximum slot length against the played segments, body-copy script, PDF edition); a handoff no check settles,
+  and a creative that must run uncropped, become flags for the model
+- indivisible blocks (`is_block_limit`, `single_block_requested`, used by the engine)
+- fixed booking options that cannot be prorated
+- the worst case of a fixed audit cohort as a projected secondary
 
 Each regex matches one dataset template and nothing else; text it does not match is left to the model.
 """
@@ -19,8 +26,8 @@ import re
 from dataclasses import dataclass, field
 
 from .data import Request, Store, _id_key
-from .engine import Directives, limit_states
-from .metrics import clean
+from .engine import Directives, build_cells, limit_states
+from .metrics import clean, meets, secondary_state
 
 SHARED_CAP_COVERS = re.compile(r"The shared cap covers (ad_\d+) and (ad_\d+) together")
 SHARED_CAP_DATED = re.compile(r"shared cap published and effective on (\d{4}-\d{2}-\d{2}) (?:was|is) \$([\d,]+(?:\.\d+)?)")
@@ -29,6 +36,45 @@ QUESTION_UNIT_VALUES = re.compile(r"published and effective on (\d{4}-\d{2}-\d{2
 ALREADY_NET = "already reflect"
 LIMIT_CONTRIBUTION = re.compile(r"Contribution is \$(\d+(?:\.\d+)?) per qualifying (?:order|unit)")
 BEFORE_INCENTIVE = "before the per-order incentive"
+
+# Creative requirements.
+CROSS_CHECK = "Cross-check this unit against the same placement sign-off"
+PLACEMENT_APPROVAL = re.compile(r"Placement approval requires the shipped creative to use (.+?)\.")
+PLACEMENT_STOPWORDS = frozenset("the a and with use creative copy wording visual message still video explainer".split())
+HANDOFF = "Signed trafficking handoff for both trial variants"
+HANDOFF_REQUIREMENT = re.compile(re.escape(HANDOFF) + r" in this placement\. (.+?)(?: The approved package\b|$)")
+MAX_SLOT_SECONDS = re.compile(r"maximum (\d+)-second")
+BODY_COPY_SCRIPT = re.compile(r"\b(Telugu|English) body copy\b")
+TELUGU = re.compile("[\u0c00-\u0c7f]")  # the Telugu block, U+0C00 to U+0C7F
+GENERAL_EDITION = re.compile(r"general edition|no [\"“]for Financial Services[\"”]", re.I)
+FINSERV_EDITION = re.compile(r"financial-services PDF", re.I)
+RUN_IN_FULL = "must run in full"
+NO_ALTERNATE_ART = "No alternate artwork, crop"
+# Tags that start a flag which carries its own label; other flags render as "CHECK: ...".
+FLAG_TAGS = ("CREATIVE CHECK REQUIRED:", "ADDRESS CHECK:", "FIXED OPTIONS CHECK:")
+
+# Indivisible blocks.
+BLOCK_LIMIT = re.compile(r"indivisible booking .*?\$(\d+(?:\.\d+)?) total|No partial placement")
+SINGLE_BLOCK_QUESTION = re.compile(r"at most one (?:complete )?block", re.I)
+
+# Fixed booking options.
+FIXED_OPTIONS = "fixed booking options"
+NOT_PRORATED = "cannot be prorated"
+OPTION_COUNT = re.compile(r"offers (\w+) fixed booking options")
+STANDALONE_OPTION = re.compile(r"(?:^|(?<=\. ))([A-Z][^.:]*?): spend \$(\d+(?:\.\d+)?) on (ad_\d+) in ([A-Z][^.]*?) for (\d+) "
+                               r"qualifying \w+ from (\d+) \w+ with (\d+) expected \w+\.")
+BUNDLE_OPTION = re.compile(r"(?:^|(?<=\. ))([A-Z][^.:]*?): spend \$(\d+(?:\.\d+)?) on ([A-Z][^.]*?) (ad_\d+) for (\d+) qualifying \w+ "
+                           r"and \$(\d+(?:\.\d+)?) on ([A-Z][^.]*?) (ad_\d+) for (\d+)\.")
+BUNDLE_SECONDARY = re.compile(r"The bundle projects (\d+) \w+ from (\d+) ([A-Z][^.]*?) \w+ and (\d+) from (\d+) ([A-Z][^.]*?) \w+\.")
+MARKET_CAP = re.compile(r"(\d+(?:\.\d+)?)% \w+ cap in every funded market")
+
+# Worst case of a fixed audit cohort.
+FIXED_COHORT = re.compile(r"fixed (\d+)-\w+ cohort: (\w+) have been adjudicated and (\w+) are unresolved")
+COHORT_AT_MOST_ONE = re.compile(r"each unresolved \w+ can add at most one \w+ and that the denominator stays (\d+)")
+COHORT_RECORDED = re.compile(r"records (\w+) \w+ among the (\w+) adjudicated")
+WORST_CASE = "worst-case rate"
+
+NUMBER_WORDS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve".split())}
 
 
 def _amount(text: str) -> float:
@@ -54,7 +100,8 @@ class AutoTerms:
         """The pack's `auto_terms`: only the fields a term set, the parsed terms and the flags. JSON-safe."""
         dv = self.directives
         directives = {k: v for k, v in (("unit_values", dv.unit_values), ("shared_caps", dv.shared_caps),
-                                        ("exclude", dv.exclude)) if v}
+                                        ("exclude", dv.exclude), ("secondary_overrides", dv.secondary_overrides),
+                                        ("fixed_options", dv.fixed_options)) if v}
         if self.sets_subtract_incentive:
             directives["subtract_incentive"] = dv.subtract_incentive
         return {"directives": directives, "terms": self.terms, "flags": self.flags}
@@ -128,6 +175,315 @@ def _limit_contributions(store: Store, req: Request, auto: AutoTerms, subtract: 
             subtract.append((True, f"{sources} states the contribution before the per-order incentive"))
 
 
+def _whole(text: str) -> int | None:
+    """A count written as digits or as a word up to twelve."""
+    t = text.strip().lower()
+    return int(t) if t.isdigit() else NUMBER_WORDS.get(t)
+
+
+def _label(ad_id: str, scope_id: str) -> str:
+    return f"{ad_id}@{scope_id}"
+
+
+def _current_limits(store: Store, req: Request) -> list[dict]:
+    """Every limit in force at the cutoff in the case's scopes, in scope and ad order."""
+    out = []
+    for scope in store.case_scopes(req.case_id):
+        sid = scope["scope_id"]
+        for ad_id in sorted({l["ad_id"] for l in store.limits_by_scope.get(sid, [])}, key=_id_key):
+            out += [l for l in limit_states(store, req, sid, ad_id) if l["state"] == "current"]
+    return out
+
+
+def _exclude(auto: AutoTerms, ad_id: str, scope_id: str, reason: str) -> None:
+    if not any(e["ad_id"] == ad_id and e.get("scope_id") == scope_id for e in auto.directives.exclude):
+        auto.directives.exclude.append({"ad_id": ad_id, "scope_id": scope_id, "reason": reason})
+
+
+# -- indivisible blocks (read by engine.build_cells and engine.single_block_mode) ------------------------
+
+
+def is_block_limit(reason: str | None) -> bool:
+    """The limit is a signed indivisible block: book its full price or nothing."""
+    return bool(BLOCK_LIMIT.search(reason or ""))
+
+
+def block_quote(reason: str | None) -> float | None:
+    """The "$N total" an indivisible-block limit quotes, if it quotes one."""
+    m = BLOCK_LIMIT.search(reason or "")
+    return _amount(m.group(1)) if m and m.group(1) else None
+
+
+def single_block_requested(req: Request) -> bool:
+    return bool(SINGLE_BLOCK_QUESTION.search(req.question))
+
+
+def _single_block(req: Request, auto: AutoTerms) -> None:
+    if single_block_requested(req):
+        auto.terms.append({"kind": "single_block", "source_id": req.case_id})
+
+
+# -- creative requirements ---------------------------------------------------------------------------------
+
+
+def _cross_check_decoys(req: Request, auto: AutoTerms, limits: list[dict]) -> None:
+    """A limit in force that opens "Cross-check this unit against the same placement sign-off" marks the unit
+    that fails that sign-off: the other unit in the slot carries the same requirement without the marker."""
+    for lim in limits:
+        if (lim["reason"] or "").startswith(CROSS_CHECK):
+            _exclude(auto, lim["ad_id"], lim["scope_id"], f"fails the placement sign-off ({lim['limit_id']})")
+            auto.terms.append({"kind": "cross_check", "ad_id": lim["ad_id"], "scope_id": lim["scope_id"],
+                               "source_id": lim["limit_id"]})
+
+
+def _tokens(text: str | None) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t]
+
+
+def requirement_tokens(requirement: str) -> tuple[list[str], list[str]]:
+    """(wanted, ruled out): the requirement's words without stopwords; a word after "no" is ruled out."""
+    words = _tokens(requirement)
+    want, avoid = [], []
+    for i, w in enumerate(words):
+        if w == "no":
+            continue
+        if i and words[i - 1] == "no":
+            avoid.append(w)
+        elif w not in PLACEMENT_STOPWORDS:
+            want.append(w)
+    return list(dict.fromkeys(want)), list(dict.fromkeys(avoid))
+
+
+def _ad_words(store: Store, ad_id: str) -> set[str]:
+    ad = store.ads[ad_id]
+    return set(_tokens(" ".join(ad[k] or "" for k in ("media_path", "ad_copy", "cta"))))
+
+
+def _placement_approval(store: Store, req: Request, auto: AutoTerms, cells: list[dict]) -> None:
+    """"Placement approval requires the shipped creative to use X": score each fundable cell by the words of X found
+    in its ad's media file name, copy and CTA (a word X rules out with "no" costs more than any match earns).
+    Only a strict winner settles it; the others are excluded. A draw is left to the model as a creative check."""
+    m = PLACEMENT_APPROVAL.search(req.question)
+    if not m:
+        return
+    requirement = m.group(1)
+    want, avoid = requirement_tokens(requirement)
+    competing = [c for c in cells if c["fundable"]]
+    if len(competing) < 2:
+        return
+    scored = []
+    for c in competing:
+        words = _ad_words(store, c["ad_id"])
+        hits, ruled_out = [w for w in want if w in words], [w for w in avoid if w in words]
+        scored.append((len(hits) - 100 * len(ruled_out), c, hits, ruled_out))
+    best = max(s for s, *_ in scored)
+    top = [x for x in scored if x[0] == best]
+    labels = [_label(c["ad_id"], c["scope_id"]) for _, c, *_ in scored]
+    # The score depends only on the ad, so one ad that is fundable in several scopes is still a single winner.
+    if len({c["ad_id"] for _, c, *_ in top}) > 1:
+        auto.flags.append(f"CREATIVE CHECK REQUIRED: placement approval requires the shipped creative to use {requirement} "
+                          f"(question), and the catalog copy, CTA and file names match {' and '.join(_label(c['ad_id'], c['scope_id']) for _, c, *_ in top)} "
+                          "equally; inspect them before booking.")
+        auto.terms.append({"kind": "placement", "requirement": requirement, "winner": None, "cells": labels,
+                           "source_id": req.case_id})
+        return
+    _, winner, hits, _ = top[0]
+    win = " and ".join(_label(c["ad_id"], c["scope_id"]) for _, c, *_ in top)
+    excluded = []
+    for _, c, _, ruled_out in scored:
+        if c["ad_id"] == winner["ad_id"]:
+            continue
+        why = f"; it shows the ruled-out {', '.join(ruled_out)}" if ruled_out else ""
+        _exclude(auto, c["ad_id"], c["scope_id"], f"placement requirement: the question requires {requirement}, which "
+                                                  f"{winner['ad_id']} matches better{why}")
+        excluded.append(_label(c["ad_id"], c["scope_id"]))
+    auto.terms.append({"kind": "placement", "requirement": requirement, "winner": win, "matched": hits,
+                       "excluded": excluded, "cells": labels, "source_id": req.case_id})
+
+
+def _played_seconds(store: Store, req: Request, cell: dict) -> float | None:
+    ends = [g["segment_end_ms"] for x in cell["deliveries"]
+            for g in store.segments_by_delivery.get(x["delivery"]["delivery_id"], []) if g["reported_on"] <= req.as_of]
+    return max(ends) / 1000 if ends else None
+
+
+def _slot_length(store: Store, req: Request, requirement: str, cells: list[dict]) -> dict | None:
+    m = MAX_SLOT_SECONDS.search(requirement)
+    if not m:
+        return None
+    limit = int(m.group(1))
+    verdicts = {}
+    for c in cells:
+        played = _played_seconds(store, req, c)
+        if played is None:
+            return None
+        seconds = f"{played:.3f}".rstrip("0").rstrip(".")
+        verdicts[_label(c["ad_id"], c["scope_id"])] = (played <= limit, f"its played segments run to {seconds}s, against a maximum {limit}-second slot")
+    return verdicts
+
+
+def _body_copy_script(store: Store, req: Request, requirement: str, cells: list[dict]) -> dict | None:
+    m = BODY_COPY_SCRIPT.search(requirement)
+    if not m:
+        return None
+    wanted = m.group(1)
+    verdicts = {}
+    for c in cells:
+        copy = store.ads[c["ad_id"]]["ad_copy"] or ""
+        script = "Telugu" if TELUGU.search(copy) else ("English" if re.search("[A-Za-z]", copy) else "no")
+        verdicts[_label(c["ad_id"], c["scope_id"])] = (script == wanted, f"its body copy is in {script} script and the handoff requires {wanted}")
+    return verdicts
+
+
+def _pdf_edition(store: Store, req: Request, requirement: str, cells: list[dict]) -> dict | None:
+    general, finserv = bool(GENERAL_EDITION.search(requirement)), bool(FINSERV_EDITION.search(requirement))
+    if general == finserv:
+        return None
+    verdicts = {}
+    for c in cells:
+        media = (store.ads[c["ad_id"]]["media_path"] or "").strip()
+        is_finserv = "finserv" in media.lower()
+        edition = "financial-services" if is_finserv else "general"
+        verdicts[_label(c["ad_id"], c["scope_id"])] = (is_finserv == finserv, f"its media ({media.rsplit('/', 1)[-1] or 'none'}) is the "
+                                                                              f"{edition} edition and the handoff requires the "
+                                                                              f"{'financial-services' if finserv else 'general'} edition")
+    return verdicts
+
+
+HANDOFF_CHECKS = (_slot_length, _body_copy_script, _pdf_edition)
+
+
+def _handoffs(store: Store, req: Request, auto: AutoTerms, limits: list[dict], cells: list[dict]) -> None:
+    """A signed trafficking handoff clears one of the two trial variants for a stated requirement. Three checks
+    settle it from the records: the slot length against the played segments, the body-copy script, and the PDF
+    edition in the media file name. A check decides only when it passes one fundable variant and fails another;
+    otherwise the model is told to inspect both. The baseline is never left empty by these checks."""
+    groups: dict[str, list[dict]] = {}
+    for lim in limits:
+        m = HANDOFF_REQUIREMENT.match(lim["reason"] or "")
+        if m:
+            groups.setdefault(m.group(1).strip(), []).append(lim)
+    for requirement, lims in groups.items():
+        covered_keys = {(l["ad_id"], l["scope_id"]) for l in lims}
+        covered = [c for c in cells if c["fundable"] and (c["ad_id"], c["scope_id"]) in covered_keys]
+        sources = ", ".join(sorted({l["limit_id"] for l in lims}, key=_id_key))
+        decided = None
+        for check in HANDOFF_CHECKS:
+            verdicts = check(store, req, requirement, covered) if len(covered) > 1 else None
+            if verdicts and any(ok for ok, _ in verdicts.values()) and not all(ok for ok, _ in verdicts.values()):
+                decided = verdicts
+                break
+        if decided is None:
+            names = " and ".join(_label(c["ad_id"], c["scope_id"]) for c in covered) or "the variants"
+            auto.flags.append(f"CREATIVE CHECK REQUIRED: the signed handoff ({sources}) clears one variant for this requirement: "
+                              f"{requirement} Inspect {names} before booking; the baseline ranks them by the metric table only.")
+            auto.terms.append({"kind": "handoff", "requirement": requirement, "decided": False, "source_id": sources})
+            continue
+        for label, (ok, detail) in decided.items():
+            if not ok:
+                ad_id, scope_id = label.split("@")
+                _exclude(auto, ad_id, scope_id, f"handoff requirement ({sources}): {detail}")
+        auto.terms.append({"kind": "handoff", "requirement": requirement, "decided": True, "source_id": sources,
+                           "verdicts": {label: {"passes": ok, "detail": detail} for label, (ok, detail) in decided.items()}})
+
+
+def _address_check(req: Request, auto: AutoTerms) -> None:
+    if RUN_IN_FULL in req.question and NO_ALTERNATE_ART in req.question:
+        auto.flags.append("ADDRESS CHECK: the question says the creative must run in full, with no alternate artwork or crop; "
+                          "confirm that the address visible in the asset is the requested location before funding it. "
+                          "The baseline does not check the image.")
+
+
+# -- fixed booking options -------------------------------------------------------------------------------
+
+
+def _fixed_options(store: Store, req: Request, auto: AutoTerms) -> None:
+    """The question's fixed booking options: each standalone option and the two-market bundle, with their
+    projected outcomes and secondary counts, each market mapped to the case scope of that region. When the
+    template is there but cannot be read in full, only a flag is added and the greedy baseline stands."""
+    q = req.question
+    if FIXED_OPTIONS not in q or NOT_PRORATED not in q:
+        return
+    regions: dict[str, list[str]] = {}
+    for s in store.case_scopes(req.case_id):
+        if s["region"]:
+            regions.setdefault(s["region"].strip().lower(), []).append(s["scope_id"])
+
+    def scope_of(market: str) -> str | None:
+        found = regions.get(market.strip().lower(), [])
+        return found[0] if len(found) == 1 else None
+
+    options = []
+    for m in STANDALONE_OPTION.finditer(q):
+        name, usd, ad_id, market, outcomes, den, num = m.groups()
+        options.append({"name": name, "lines": [{"ad_id": ad_id, "scope_id": scope_of(market), "market": market,
+                                                  "allocation_usd": _amount(usd), "outcomes": int(outcomes),
+                                                  "secondary_numerator": int(num), "secondary_denominator": int(den)}]})
+    bundle, bundle_secondary = BUNDLE_OPTION.search(q), BUNDLE_SECONDARY.search(q)
+    if bundle and bundle_secondary:
+        name, usd1, market1, ad1, n1, usd2, market2, ad2, n2 = bundle.groups()
+        u1, d1, sm1, u2, d2, sm2 = bundle_secondary.groups()
+        secondary = {sm1.strip().lower(): (int(u1), int(d1)), sm2.strip().lower(): (int(u2), int(d2))}
+        lines = []
+        for usd, market, ad_id, n in ((usd1, market1, ad1, n1), (usd2, market2, ad2, n2)):
+            num, den = secondary.get(market.strip().lower(), (None, None))
+            lines.append({"ad_id": ad_id, "scope_id": scope_of(market), "market": market, "allocation_usd": _amount(usd),
+                          "outcomes": int(n), "secondary_numerator": num, "secondary_denominator": den})
+        options.append({"name": name, "lines": lines})
+    count = OPTION_COUNT.search(q)
+    expected = _whole(count.group(1)) if count else None
+    complete = (bool(options) and expected == len(options) and bundle is not None
+                and all(l["scope_id"] and l["secondary_numerator"] is not None for o in options for l in o["lines"]))
+    if not complete:
+        auto.flags.append("FIXED OPTIONS CHECK: the question offers fixed booking options that cannot be prorated, but they "
+                          "could not be read in full. The baseline below is the greedy booking; book exactly one offered "
+                          "option set instead, checked against the stated limits.")
+        return
+    cap = MARKET_CAP.search(q)
+    auto.directives.fixed_options = {"options": options, "market_cap_pct": _amount(cap.group(1)) if cap else None,
+                                     "source_id": req.case_id}
+    auto.terms.append({"kind": "fixed_options", "source_id": req.case_id})
+
+
+# -- worst case of a fixed audit cohort ----------------------------------------------------------------
+
+
+def _worst_case_cohort(store: Store, req: Request, auto: AutoTerms) -> None:
+    """A fixed audit cohort with some results unresolved: the worst case counts every unresolved member as a
+    failure over the fixed denominator. It becomes a projected secondary for the one delivery whose selected
+    secondary is pending on a denominator of the cohort's size."""
+    q = req.question
+    if WORST_CASE not in q:
+        return
+    cohort_m, stays_m, recorded_m = FIXED_COHORT.search(q), COHORT_AT_MOST_ONE.search(q), COHORT_RECORDED.search(q)
+    if not (cohort_m and stays_m and recorded_m):
+        return
+    cohort, adjudicated, unresolved = int(cohort_m.group(1)), _whole(cohort_m.group(2)), _whole(cohort_m.group(3))
+    stays, recorded, among = int(stays_m.group(1)), _whole(recorded_m.group(1)), _whole(recorded_m.group(2))
+    if None in (adjudicated, unresolved, recorded, among) or adjudicated + unresolved != cohort or stays != cohort or among != adjudicated:
+        auto.flags.append("The question describes a fixed audit cohort whose counts do not add up; work out the worst case yourself.")
+        return
+    pending = []
+    for d in store.case_deliveries(req.case_id):
+        state = secondary_state(store, req, d["delivery_id"])
+        if state["status"] == "pending" and state["denominator"] == cohort:
+            pending.append((d, state))
+    if len(pending) != 1:
+        auto.flags.append(f"The question gives the worst case of a fixed {cohort}-member cohort, but no single pending "
+                          "secondary report matches it; apply it yourself.")
+        return
+    d, state = pending[0]
+    worst = recorded + unresolved
+    basis = (f"worst case of the question's fixed {cohort}-member cohort: {recorded} recorded among {adjudicated} adjudicated, "
+             f"plus {unresolved} unresolved that can each add at most one")
+    auto.directives.secondary_overrides[d["delivery_id"]] = {"numerator": worst, "denominator": cohort, "basis": basis}
+    auto.terms.append({"kind": "worst_case_secondary", "delivery_id": d["delivery_id"], "ad_id": d["ad_id"],
+                       "scope_id": d["scope_id"], "report_id": state["report_id"], "best_numerator": recorded,
+                       "numerator": worst, "denominator": cohort,
+                       "meets_limit": meets(req.secondary_operator, req.secondary_limit_pct, worst, cohort),
+                       "source_id": req.case_id})
+
+
 def auto_directives(store: Store, req: Request) -> AutoTerms:
     """Directives that follow from the request's own text, with the terms behind them."""
     auto = AutoTerms()
@@ -142,6 +498,18 @@ def auto_directives(store: Store, req: Request) -> AutoTerms:
     elif settings:
         auto.flags.append("The terms disagree on whether to subtract the incentive (" + "; ".join(why for _, why in subtract)
                           + "); the default (subtract) applies unless a directive says otherwise.")
+    _single_block(req, auto)
+    _fixed_options(store, req, auto)
+    _worst_case_cohort(store, req, auto)
+    limits = _current_limits(store, req)
+    _cross_check_decoys(req, auto, limits)
+    # The placement and handoff checks weigh the cells that are fundable under the terms read so far, so they need
+    # the metric table; it is built only for a request that states one of those templates.
+    if PLACEMENT_APPROVAL.search(req.question) or any((l["reason"] or "").startswith(HANDOFF) for l in limits):
+        cells = build_cells(store, req, auto.directives)
+        _placement_approval(store, req, auto, cells)
+        _handoffs(store, req, auto, limits, cells)
+    _address_check(req, auto)
     return auto
 
 
@@ -152,6 +520,8 @@ def merge(auto: AutoTerms, model: Directives) -> tuple[Directives, list[str]]:
     - shared caps: a parsed cap replaces a model cap on the same set of ads
     - exclusions: the union
     - subtract_incentive: the parsed setting only when a term states it
+    - secondary overrides: the parsed one wins for its delivery
+    - fixed booking options: only ever parsed
 
     Also returns one line per model value that a parsed term replaced.
     """
@@ -181,7 +551,15 @@ def merge(auto: AutoTerms, model: Directives) -> tuple[Directives, list[str]]:
     # The default is True, so only a model's False is known to be sent; a True may be the default and is not listed.
     if auto.sets_subtract_incentive and subtract and not model.subtract_incentive:
         replaced.append("subtract_incentive false replaced by the parsed true (the terms state the contribution before the incentive)")
+    secondary_overrides = dict(model.secondary_overrides)
+    for did, override in a.secondary_overrides.items():
+        mine = secondary_overrides.get(did)
+        if mine is not None and (mine["numerator"], mine["denominator"]) != (override["numerator"], override["denominator"]):
+            replaced.append(f"secondary override for {did}: {mine['numerator']}/{mine['denominator']} replaced by the parsed "
+                            f"{override['numerator']}/{override['denominator']}")
+        secondary_overrides[did] = override
     # Every field merge does not handle keeps the model's value, including fields added to Directives later.
     merged = dataclasses.replace(model, unit_values=unit_values, subtract_incentive=subtract, shared_caps=shared_caps,
-                                 exclude=exclude)
+                                 exclude=exclude, secondary_overrides=secondary_overrides,
+                                 fixed_options=a.fixed_options or model.fixed_options)
     return merged, replaced

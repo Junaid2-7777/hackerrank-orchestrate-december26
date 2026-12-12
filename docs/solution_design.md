@@ -41,8 +41,13 @@ The agent loop keeps one message format (content blocks: text, tool call, tool r
 | Cap shared by two ads | case_82 | `shared_caps`, parsed by `terms.py` (latest dated cap effective by the cutoff) |
 | Per-ad signed contribution | case_36 | `unit_values`, `subtract_incentive: false`, parsed by `terms.py` |
 | Contribution in the limit in force | case_59 | `unit_values`, incentive still subtracted, parsed by `terms.py` |
-| Creative fails a slot requirement | case_71 | `exclude`, after inspecting the played window |
-| Indivisible block, at most one | case_54 | Model computes with `calculate` and submits directly |
+| Cross-check decoy in the limit in force | case_236 | Excluded by `terms.py` ("fails the placement sign-off") |
+| Placement approval names the creative | case_61 | `terms.py` scores catalog copy, CTA and file names; a strict winner excludes the rest, a draw is a CREATIVE CHECK flag and a TIE line (case_157) |
+| Creative fails a slot requirement | case_71 | Signed handoff: slot length, body-copy script and PDF edition are settled by `terms.py` (case_249, 455, 241); the rest is a CREATIVE CHECK flag, then `exclude` after inspecting the played window |
+| Indivisible block, at most one | case_54 | Single-block booking in `engine.plan_booking`: the best rounded-down projection, at exactly the signed price; the verifier rejects partial or second blocks |
+| Fixed booking options | case_293, case_442 | Parsed by `terms.py`; the best feasible option set is booked exactly as offered, never prorated |
+| Worst case of a fixed audit cohort | case_642 | `secondary_overrides`: the pending secondary is judged on the worst case, status `projected` |
+| Net value not positive | case_470 | Not fundable |
 | Use or ignore a snapshot | | `report_overrides` |
 | Test slot prices, result-date maths | many | `estimated_cost_usd`, `fits_deadline` on the proposed comparison |
 

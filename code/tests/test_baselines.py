@@ -57,6 +57,51 @@ EXPECTED_CHANGES: dict[str, list[tuple]] = {
     "case_346": [("ad_93", "scope_504", 125)],
     "case_518": [("ad_127", "scope_594", 160)],
     "case_626": [("ad_81", "scope_649", 160)],
+    # P2: creative requirements decided from the records (adplan/terms.py). Unchanged on purpose: the decoy cases
+    # case_75, 162, 303 and 570, the handoff cases case_388 and 579, and the unresolved ties case_157 and 257.
+    # Cross-check decoy in the limit in force is excluded (8).
+    "case_101": [("ad_102", "scope_1113", 135)],
+    "case_103": [("ad_55", "scope_1115", 108)],
+    "case_188": [("ad_34", "scope_1156", 118)],
+    "case_236": [("ad_13", "scope_1179", 105)],
+    "case_237": [("ad_23", "scope_1181", 135)],
+    "case_513": [],                                       # the other unit misses the secondary limit (31/348 > 8%)
+    "case_614": [("ad_21", "scope_1373", 116)],
+    "case_625": [("ad_76", "scope_1375", 128)],
+    # Placement approval in the question, matched against the catalog copy, CTA and file names (9).
+    "case_61": [("ad_64", "scope_1087", 140)],
+    "case_64": [("ad_132", "scope_1089", 120)],
+    "case_171": [("ad_68", "scope_1151", 145)],
+    "case_267": [("ad_47", "scope_1194", 120)],
+    "case_304": [("ad_124", "scope_1227", 155)],
+    "case_326": [("ad_61", "scope_1240", 135)],
+    "case_407": [("ad_51", "scope_1279", 125)],
+    "case_452": [("ad_72", "scope_1297", 150)],
+    "case_516": [("ad_11", "scope_1325", 125)],
+    # Signed trafficking handoff settled by slot length, body-copy script or PDF edition (3).
+    "case_249": [("ad_192", "scope_792", 130)],
+    "case_455": [("ad_217", "scope_1301", 120)],
+    "case_241": [("ad_211", "scope_1186", 140)],
+    # P3: special booking modes (adplan/engine.py plan_booking).
+    # One indivisible block, the best rounded-down projection, at exactly its signed price (10).
+    "case_54": [("ad_41", "scope_336", 150)],
+    "case_63": [("ad_28", "scope_345", 131)],
+    "case_197": [("ad_76", "scope_417", 142)],
+    "case_247": [("ad_132", "scope_451", 107)],
+    "case_307": [("ad_42", "scope_480", 151)],
+    "case_308": [("ad_131", "scope_482", 112)],
+    "case_440": [("ad_29", "scope_556", 138)],
+    "case_477": [("ad_12", "scope_568", 116)],
+    "case_520": [("ad_13", "scope_596", 123)],
+    "case_586": [("ad_75", "scope_638", 139)],
+    # Fixed booking options that cannot be prorated (2). case_442's 12% per-market cap rules out the Seattle
+    # option, so the bundle wins. case_293 has no per-market cap: Seattle video plus Boston text (each bought once,
+    # no shared line) projects 20 orders at a combined 4/40 = 10%, within the account-wide 10% limit and the $120
+    # budget, which beats the bundle's 17. The review plan listed the bundle for case_293 as well.
+    "case_293": [("ad_13", "scope_291", 60), ("ad_12", "scope_292", 60)],
+    "case_442": [("ad_13", "scope_293", 42), ("ad_12", "scope_294", 58)],
+    # Worst case of the question's fixed audit cohort, 2/100 = 2% (1). case_643's worst case is 3%, so it stays ad_107.
+    "case_642": [("ad_191", "scope_1462", 140)],
 }
 
 

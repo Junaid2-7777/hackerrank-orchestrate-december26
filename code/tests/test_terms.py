@@ -97,7 +97,8 @@ def test_each_template_matches_only_its_cases(store):
                     for l in store.limits_by_scope.get(s["scope_id"], []) if LIMIT_CONTRIBUTION.search(l["reason"] or "")})
     assert len(shared) == 18 and len(unit) == 6 and len(limit) == 10
     assert not set(shared) & {r.case_id for r in store.samples}
-    parsed = {r.case_id for r in store.scored + store.samples if auto_directives(store, r).terms}
+    p1_kinds = {"shared_cap", "unit_values", "limit_contribution"}      # the other kinds are pinned in test_requirements.py
+    parsed = {r.case_id for r in store.scored + store.samples if any(t["kind"] in p1_kinds for t in auto_directives(store, r).terms)}
     assert parsed == set(shared) | set(unit) | set(limit)
 
 

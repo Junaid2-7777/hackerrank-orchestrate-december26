@@ -10,8 +10,8 @@ import json
 import math
 
 from .data import Request, Store
-from .engine import Directives
-from .evidence import build_pack, decision_metrics, standard_refs
+from .engine import Directives, fixed_option_sets, single_block_mode
+from .evidence import build_pack, decision_metrics, money, standard_refs
 from .metrics import clean
 
 OUTPUT_COLUMNS = [
@@ -174,7 +174,43 @@ def check_allocations(req: Request, pack: dict, allocations: list[dict]) -> list
             problems.append(f"{shared['ad_ids']} get ${clean(used)} together but share a cap of ${clean(shared['cap_usd'])}")
     if total > req.budget_usd + EPS:
         problems.append(f"allocations total ${clean(total)} but the budget is ${clean(req.budget_usd)}")
+    problems += _check_blocks(req, pack, per_cell)
+    if dv.fixed_options.get("options") and per_cell:
+        problems += _check_fixed_options(req, pack, per_cell)
     return problems
+
+
+def _check_blocks(req: Request, pack: dict, per_cell: dict[tuple[str, str], float]) -> list[str]:
+    """An indivisible block is booked at exactly its signed price or not at all, and at most one block when the
+    request allows only one."""
+    problems, blocks = [], []
+    cells = {(c["ad_id"], c["scope_id"]): c for c in pack["cells"]}
+    for (ad, sid), amount in per_cell.items():
+        cell = cells.get((ad, sid))
+        if cell is None or cell.get("block_usd") is None:
+            continue
+        blocks.append(f"{ad} @ {sid}")
+        if abs(amount - cell["block_usd"]) > EPS:
+            problems.append(f"{ad} @ {sid} is an indivisible block: book exactly {money(cell['block_usd'])} or nothing, "
+                            f"not {money(amount)}")
+    if len(blocks) > 1 and single_block_mode(req, pack["cells"]):
+        problems.append(f"at most one complete block may be booked, but the plan books {len(blocks)}: {', '.join(blocks)}")
+    return problems
+
+
+def _check_fixed_options(req: Request, pack: dict, per_cell: dict[tuple[str, str], float]) -> list[str]:
+    """With fixed booking options the allocations must be exactly one purchasable set of them, and a feasible one."""
+    sets = fixed_option_sets(req, pack["cells"], pack["directives"])
+    booked = sorted((ad, sid, round(amount, 2)) for (ad, sid), amount in per_cell.items())
+    for s in sets:
+        if sorted((l["ad_id"], l["scope_id"], round(float(l["allocation_usd"]), 2)) for l in s["lines"]) == booked:
+            if s["feasible"]:
+                return []
+            return [f"the fixed option set {' + '.join(s['names'])} is not feasible: {'; '.join(s['why_not'])}"]
+    offered = "; ".join(f"{' + '.join(s['names'])} (" + ", ".join(f"{l['ad_id']} @ {l['scope_id']} {money(l['allocation_usd'])}"
+                                                               for l in s["lines"]) + ")" for s in sets if s["feasible"])
+    return ["the question's booking options are fixed and cannot be prorated: book exactly one feasible option set "
+            f"({offered or 'none is feasible'}) or nothing"]
 
 
 def normalize_allocations(raw) -> tuple[list[dict], list[str]]:

@@ -23,7 +23,7 @@ from . import creative, offline
 from .backends import default_model, error_classes, make_backend, resolve_provider
 from .data import REPO_ROOT, Request, Store
 from .engine import Directives
-from .evidence import TERMS_HEADING, build_pack, render_cells, render_pack, render_terms
+from .evidence import BOOKING_RULES, TERMS_HEADING, build_pack, render_cells, render_pack, render_terms, render_ties
 from .prompts import SYSTEM_PROMPT, user_prompt
 from .verify import _as_id, assemble
 
@@ -77,6 +77,14 @@ DIRECTIVES_SCHEMA = {
             "required": ["ad_id", "scope_id", "cap_usd", "reason"]}},
         "report_overrides": {"type": "object", "description": "delivery_id -> outcome report_id that governs that delivery.",
                              "additionalProperties": {"type": "string"}},
+        "secondary_overrides": {
+            "type": "object",
+            "description": "delivery_id -> projected secondary counts for a delivery whose selected secondary report is still "
+                           "pending, when the question fixes them (for example the worst case of a fixed audit cohort). "
+                           "The cell is then judged on these counts with status projected. A settled report is never overridden.",
+            "additionalProperties": {"type": "object", "properties": {
+                "numerator": {"type": "integer"}, "denominator": {"type": "integer"}, "basis": {"type": "string"}},
+                "required": ["numerator", "denominator", "basis"]}},
     },
 }
 
@@ -281,8 +289,10 @@ class Planner:
             pack = build_pack(self.store, req, dv)
             terms = render_terms(pack)
             text = "\n".join([f"{TERMS_HEADING}:"] + terms + [""]) + "\n" if terms else ""
-            text += (f"Metric table with these directives:\n{render_cells(pack)}\n\nGreedy booking: {pack['baseline']['allocations']}; "
+            booking = "Greedy booking" if pack["baseline"]["mode"] == "greedy" else f"Booking ({BOOKING_RULES[pack['baseline']['mode']]})"
+            text += (f"Metric table with these directives:\n{render_cells(pack)}\n\n{booking}: {pack['baseline']['allocations']}; "
                      f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
+            text += "".join(f"\n{line}" for line in render_ties(pack))
             return text, False, {"directives": dv.to_dict(), "allocations": pack["baseline"]["allocations"]}
         if name == "calculate":
             try:
