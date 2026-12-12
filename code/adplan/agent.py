@@ -1,0 +1,320 @@
+"""The planning agent: one tool-using model loop per request.
+
+The harness retrieves the evidence pack, the model reads it and may inspect
+creatives, recompute the plan under request-specific directives, or do
+arithmetic, and then submits a plan. The verifier rejects anything that
+breaks eligibility, a cap, the budget or the cutoff, and the model fixes it.
+"""
+from __future__ import annotations
+
+import ast
+import operator
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+
+import anthropic
+
+from . import creative, offline
+from .data import Request, Store
+from .engine import Directives
+from .evidence import build_pack, render_cells, render_pack
+from .prompts import SYSTEM_PROMPT, user_prompt
+from .verify import assemble
+
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+@dataclass
+class AgentConfig:
+    model: str = field(default_factory=lambda: os.environ.get("ADPLAN_MODEL", "claude-opus-5-5"))
+    effort: str = field(default_factory=lambda: os.environ.get("ADPLAN_EFFORT", "medium"))
+    max_tokens: int = 16000
+    max_turns: int = 10
+    max_submit_attempts: int = 3
+    refusal_fallbacks: bool = field(default_factory=lambda: os.environ.get("ADPLAN_REFUSAL_FALLBACKS", "1") != "0")
+
+
+DIRECTIVES_SCHEMA = {
+    "type": "object",
+    "description": "Request-specific adjustments to the default rules. Omit any you do not need.",
+    "properties": {
+        "unit_values": {"type": "object", "description": "ad_id -> USD value per qualifying outcome, for net_value requests that give per-ad terms.",
+                        "additionalProperties": {"type": "number"}},
+        "subtract_incentive": {"type": "boolean", "description": "False when the stated unit values already reflect incentives or credits. Default true."},
+        "min_confirmed_outcomes": {"type": "integer", "description": "Do not fund a cell with fewer confirmed qualifying outcomes than this."},
+        "shared_caps": {"type": "array", "items": {"type": "object", "properties": {
+            "ad_ids": {"type": "array", "items": {"type": "string"}}, "cap_usd": {"type": "number"}, "reason": {"type": "string"}},
+            "required": ["ad_ids", "cap_usd"]}},
+        "exclude": {"type": "array", "items": {"type": "object", "properties": {
+            "ad_id": {"type": "string"}, "scope_id": {"type": "string", "description": "Omit to exclude the ad in every scope."},
+            "reason": {"type": "string"}}, "required": ["ad_id", "reason"]}},
+        "cap_overrides": {"type": "array", "items": {"type": "object", "properties": {
+            "ad_id": {"type": "string"}, "scope_id": {"type": "string"}, "cap_usd": {"type": "number"}, "reason": {"type": "string"}},
+            "required": ["ad_id", "scope_id", "cap_usd", "reason"]}},
+        "report_overrides": {"type": "object", "description": "delivery_id -> outcome report_id that governs that delivery.",
+                             "additionalProperties": {"type": "string"}},
+    },
+}
+
+TOOLS = [
+    {
+        "name": "inspect_creative",
+        "description": "Look at an ad's creative. Returns the copy and CTA, the image(s), or frames from the video with timestamps "
+                       "measured from the start of the original video. For a video, pass start_s and end_s to look at the portion that "
+                       "actually played in a delivery (see that delivery's video segments). Audio is not available.",
+        "input_schema": {"type": "object", "properties": {
+            "ad_id": {"type": "string"},
+            "start_s": {"type": "number", "description": "Window start in seconds. Default 0."},
+            "end_s": {"type": "number", "description": "Window end in seconds. Default: end of the video."},
+            "frames": {"type": "integer", "description": "How many frames to sample in the window, 1 to 8. Default 6."}},
+            "required": ["ad_id"]},
+    },
+    {
+        "name": "recompute_plan",
+        "description": "Re-run the metric table and the greedy booking with request-specific directives applied. Use it after you "
+                       "extract terms from the question (unit values, shared cap, minimum outcomes, exclusions, snapshot overrides).",
+        "input_schema": {"type": "object", "properties": {"directives": DIRECTIVES_SCHEMA}, "required": ["directives"]},
+    },
+    {
+        "name": "calculate",
+        "description": "Evaluate an arithmetic expression exactly. Supports + - * / // % ** and parentheses, plus floor, ceil, round, min, max, abs. "
+                       "Example: floor(150 / 1453.08 * 108).",
+        "input_schema": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]},
+    },
+    {
+        "name": "submit_plan",
+        "description": "Submit the final plan. The harness validates it against the records. If it returns problems, fix them and submit again.",
+        "input_schema": {"type": "object", "properties": {
+            "directives": DIRECTIVES_SCHEMA,
+            "allocations": {"type": "array", "description": "Funded placements. Empty when nothing should be booked.", "items": {
+                "type": "object", "properties": {"ad_variant_id": {"type": "string"}, "scope_id": {"type": "string"},
+                                                 "allocation_usd": {"type": "number"}},
+                "required": ["ad_variant_id", "scope_id", "allocation_usd"]}},
+            "creative_recommendations": {"type": "array", "items": {"type": "object", "properties": {
+                "ad_variant_id": {"type": ["string", "null"]}, "element": {"type": "string"}, "proposed_change": {"type": "string"},
+                "reference": {"type": "string", "description": "Timestamp range, image detail, or exact line of copy."},
+                "reason": {"type": "string"}, "source_id": {"type": "string"}},
+                "required": ["ad_variant_id", "element", "proposed_change"]}},
+            "comparisons": {"type": "array", "items": {"type": "object", "properties": {
+                "status": {"type": "string", "enum": ["analyzed", "proposed"]},
+                "comparison_id": {"type": ["string", "null"]},
+                "arms": {"type": "array", "items": {"type": "string"}},
+                "varied": {"type": "array", "items": {"type": "string"}},
+                "held_fixed": {"type": "array", "items": {"type": "string"}},
+                "finding": {"type": "string", "description": "For analyzed comparisons."},
+                "decision_rule": {"type": "string", "description": "For proposed comparisons."},
+                "estimated_cost_usd": {"type": "number", "description": "Only when the question gives test prices."},
+                "fits_deadline": {"type": "boolean", "description": "Only when the question gives a date for the result."}},
+                "required": ["status", "comparison_id", "arms", "varied", "held_fixed"]}},
+            "extra_evidence": {"type": "array", "items": {"type": "object", "properties": {
+                "source_id": {"type": "string"}, "detail": {"type": "string"}}, "required": ["source_id", "detail"]}},
+            "rationale": {"type": "string"}},
+            "required": ["allocations", "creative_recommendations", "comparisons", "extra_evidence", "rationale"]},
+    },
+]
+
+_BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+_UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def calculate(expression: str) -> float:
+    """Evaluate arithmetic without eval()."""
+    import math
+    funcs = {"floor": math.floor, "ceil": math.ceil, "round": round, "min": min, "max": max, "abs": abs}
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN:
+            left, right = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 64:
+                raise ValueError("exponent too large")
+            return _BIN[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
+            return _UNARY[type(node.op)](ev(node.operand))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in funcs and not node.keywords:
+            return funcs[node.func.id](*[ev(a) for a in node.args])
+        raise ValueError(f"unsupported expression element: {ast.dump(node)[:60]}")
+
+    return ev(ast.parse(expression.replace("$", "").replace(",", ""), mode="eval"))
+
+
+class Usage:
+    """Thread-safe token counters per model."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.by_model: dict[str, dict[str, int]] = {}
+
+    def add(self, model: str, usage) -> dict:
+        row = {
+            "calls": 1,
+            "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+            "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+            "cache_creation_input_tokens": int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
+            "cache_read_input_tokens": int(getattr(usage, "cache_read_input_tokens", 0) or 0),
+        }
+        with self._lock:
+            total = self.by_model.setdefault(model, {k: 0 for k in row})
+            for k, v in row.items():
+                total[k] += v
+        return row
+
+
+def retrieval_steps(req: Request, pack: dict) -> list[dict]:
+    """What the harness retrieved before the model ran, for the trace."""
+    eligible = [s["scope_id"] for s in pack["scopes"] if s["eligible"] == 1]
+    return [
+        {"type": "retrieval", "tool": "get_brief", "campaign_id": req.campaign_id, "source": pack["brief"]["path"]},
+        {"type": "retrieval", "tool": "get_scopes", "case_id": req.case_id, "scope_ids": [s["scope_id"] for s in pack["scopes"]],
+         "eligible_scope_ids": eligible},
+        {"type": "retrieval", "tool": "query_performance", "as_of": req.as_of,
+         "delivery_ids": [d["delivery_id"] for d in pack["deliveries"]],
+         "outcome_report_ids": [d["outcome"]["report_id"] for d in pack["deliveries"] if d["outcome"]["report_id"]],
+         "secondary_report_ids": [d["secondary"]["report_id"] for d in pack["deliveries"] if d["secondary"]["report_id"]],
+         "withheld_after_cutoff": sum(d["outcome"]["hidden_after_cutoff"] + d["secondary"]["hidden_after_cutoff"] for d in pack["deliveries"])},
+        {"type": "retrieval", "tool": "get_ad_limits",
+         "limits": [{"limit_id": l["limit_id"], "state": l["state"]} for c in pack["cells"] for l in c["limits"]]},
+        {"type": "retrieval", "tool": "get_comparisons", "comparison_ids": [c["comparison_id"] for c in pack["comparisons"]]},
+        {"type": "retrieval", "tool": "list_creatives", "ad_ids": [a["ad_id"] for a in pack["ads"]],
+         "peer_ad_ids": [p["ad"]["ad_id"] for p in pack["peers"]]},
+        {"type": "engine", "tool": "baseline_plan", "allocations": pack["baseline"]["allocations"],
+         "unallocated_budget_usd": pack["baseline"]["unallocated_budget_usd"]},
+    ]
+
+
+def offline_case(store: Store, req: Request, note: str = "offline mode") -> dict:
+    pack = build_pack(store, req)
+    result = assemble(store, req, offline.submission(store, req))
+    return {"case_id": req.case_id, "mode": "offline", "note": note, "model": None, "steps": retrieval_steps(req, pack),
+            "usage": {}, "directives": result["directives"], "problems": result["problems"], "row": result["row"]}
+
+
+class Planner:
+    def __init__(self, store: Store, config: AgentConfig | None = None, client: anthropic.Anthropic | None = None):
+        self.store = store
+        self.config = config or AgentConfig()
+        self.client = client or anthropic.Anthropic()
+        self.usage = Usage()
+        self._use_fallbacks = self.config.refusal_fallbacks
+
+    # -- model call -----------------------------------------------------------
+
+    def _create(self, messages: list[dict]):
+        kwargs = dict(
+            model=self.config.model,
+            max_tokens=self.config.max_tokens,
+            system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
+            tools=TOOLS,
+            output_config={"effort": self.config.effort},
+            messages=messages,
+        )
+        if self._use_fallbacks:
+            try:
+                return self.client.beta.messages.create(betas=[FALLBACK_BETA], fallbacks="default", **kwargs)
+            except anthropic.BadRequestError as exc:
+                if "fallback" not in str(exc).lower():
+                    raise
+                self._use_fallbacks = False   # this model or account does not take the parameter
+        return self.client.messages.create(**kwargs)
+
+    # -- tools ----------------------------------------------------------------
+
+    def _run_tool(self, req: Request, name: str, args: dict, state: dict) -> tuple[list[dict] | str, bool, dict]:
+        """Returns (tool_result content, is_error, trace summary)."""
+        if name == "inspect_creative":
+            blocks, summary = creative.inspect(self.store, req.campaign_id, str(args.get("ad_id", "")), args.get("start_s"),
+                                               args.get("end_s"), args.get("frames"))
+            return blocks, "error" in summary, summary
+        if name == "recompute_plan":
+            try:
+                dv = Directives.from_dict(args.get("directives"))
+            except (KeyError, TypeError, ValueError) as exc:
+                return f"Bad directives: {exc}", True, {"error": str(exc)}
+            pack = build_pack(self.store, req, dv)
+            text = (f"Metric table with these directives:\n{render_cells(pack)}\n\nGreedy booking: {pack['baseline']['allocations']}; "
+                    f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
+            return text, False, {"directives": dv.to_dict(), "allocations": pack["baseline"]["allocations"]}
+        if name == "calculate":
+            try:
+                value = calculate(str(args.get("expression", "")))
+            except (ValueError, SyntaxError, ZeroDivisionError, TypeError, OverflowError) as exc:
+                return f"Could not evaluate: {exc}", True, {"error": str(exc)}
+            return str(value), False, {"result": value}
+        if name == "submit_plan":
+            result = assemble(self.store, req, args)
+            state["last"] = result
+            if result["problems"]:
+                state["attempts"] += 1
+                listing = "\n".join(f"- {p}" for p in result["problems"])
+                return (f"The plan was not accepted. Fix these and call submit_plan again:\n{listing}"), True, {"problems": result["problems"]}
+            state["final"] = result
+            return "Plan accepted.", False, {"accepted": True}
+        return f"Unknown tool {name}", True, {"error": "unknown tool"}
+
+    # -- one case -------------------------------------------------------------
+
+    def run_case(self, req: Request) -> dict:
+        cfg = self.config
+        started = time.time()
+        pack = build_pack(self.store, req)
+        trace = {"case_id": req.case_id, "mode": "agent", "model": cfg.model, "effort": cfg.effort,
+                 "steps": retrieval_steps(req, pack),
+                 "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}
+        messages: list[dict] = [{"role": "user", "content": user_prompt(req, render_pack(pack))}]
+        state = {"final": None, "last": None, "attempts": 0}
+        nudged = False
+        stop = "max_turns"
+        for _ in range(cfg.max_turns):
+            response = self._create(messages)
+            used = self.usage.add(response.model or cfg.model, response.usage)
+            for k, v in used.items():
+                trace["usage"][k] += v
+            text = " ".join(b.text for b in response.content if b.type == "text").strip()
+            trace["steps"].append({"type": "model", "stop_reason": response.stop_reason, "served_by": response.model,
+                                   "text": text[:2000], "usage": used})
+            if response.stop_reason == "refusal":
+                stop = "refusal"
+                break
+            messages.append({"role": "assistant", "content": response.content})
+            calls = [b for b in response.content if b.type == "tool_use"]
+            if not calls:
+                if nudged:
+                    stop = "no_submission"
+                    break
+                nudged = True
+                messages.append({"role": "user", "content": "Call submit_plan with the final plan now."})
+                continue
+            results = []
+            for call in calls:
+                args = call.input if isinstance(call.input, dict) else {}
+                content, is_error, summary = self._run_tool(req, call.name, args, state)
+                trace["steps"].append({"type": "tool", "tool": call.name, "input": args, "is_error": is_error, "result": summary})
+                results.append({"type": "tool_result", "tool_use_id": call.id, "content": content, "is_error": is_error})
+            messages.append({"role": "user", "content": results})
+            if state["final"] is not None:
+                stop = "submitted"
+                break
+            if state["attempts"] >= cfg.max_submit_attempts:
+                stop = "submit_attempts_exhausted"
+                break
+        trace["stop"] = stop
+        trace["seconds"] = round(time.time() - started, 1)
+        if state["final"] is not None:
+            result = state["final"]
+            trace["problems"] = []
+        else:
+            # No accepted plan: book the deterministic baseline so the row is still valid.
+            result = assemble(self.store, req, offline.submission(self.store, req))
+            trace["mode"] = "agent_fallback"
+            trace["fallback_reason"] = stop
+            trace["rejected_problems"] = state["last"]["problems"] if state["last"] else []
+            trace["problems"] = result["problems"]
+        trace["directives"] = result["directives"]
+        trace["row"] = result["row"]
+        return trace
