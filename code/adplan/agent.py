@@ -23,7 +23,8 @@ from . import creative, offline
 from .backends import default_model, error_classes, make_backend, resolve_provider
 from .data import REPO_ROOT, Request, Store
 from .engine import Directives
-from .evidence import BOOKING_RULES, TERMS_HEADING, build_pack, render_cells, render_pack, render_terms, render_ties
+from .evidence import (BOOKING_RULES, TERMS_HEADING, TEST_TERMS_HEADING, build_pack, render_cells, render_pack, render_terms,
+                       render_test_terms, render_ties)
 from .prompts import SYSTEM_PROMPT, user_prompt
 from .verify import _as_id, assemble
 
@@ -135,8 +136,12 @@ TOOLS = [
                 "held_fixed": {"type": "array", "items": {"type": "string"}},
                 "finding": {"type": "string", "description": "For analyzed comparisons."},
                 "decision_rule": {"type": "string", "description": "For proposed comparisons."},
-                "estimated_cost_usd": {"type": "number", "description": "Only when the question gives test prices."},
-                "fits_deadline": {"type": "boolean", "description": "Only when the question gives a date for the result."}},
+                "estimated_cost_usd": {"type": "number", "description": "Only when the request gives test prices: all arms plus any "
+                                       "one-time fees. With a choice of priced slots, the price of the slot you propose."},
+                "fits_deadline": {"type": "boolean", "description": "Only when the question gives a date for the result."},
+                "start_date": {"type": "string", "description": "With fits_deadline: the test's start date, YYYY-MM-DD (day zero)."},
+                "delivery_days": {"type": "integer", "description": "With fits_deadline: full days of delivery after the start."},
+                "review_days": {"type": "integer", "description": "With fits_deadline: full days of review after delivery."}},
                 "required": ["status", "comparison_id", "arms", "varied", "held_fixed"]}},
             "extra_evidence": {"type": "array", "items": {"type": "object", "properties": {
                 "source_id": {"type": "string"}, "detail": {"type": "string"}}, "required": ["source_id", "detail"]}},
@@ -236,6 +241,7 @@ def offline_case(store: Store, req: Request, note: str = "offline mode") -> dict
     result = assemble(store, req, offline.submission(store, req))
     return {"case_id": req.case_id, "mode": "offline", "note": note, "provider": None, "model": None, "steps": retrieval_steps(req, pack),
             "usage": {}, "directives": result["directives"], "auto_terms": result["auto_terms"], "problems": result["problems"],
+            "auto_added_comparisons": result["auto_added_comparisons"], "soft_problems": result["soft_problems"],
             "row": result["row"]}
 
 
@@ -293,6 +299,9 @@ class Planner:
             text += (f"Metric table with these directives:\n{render_cells(pack)}\n\n{booking}: {pack['baseline']['allocations']}; "
                      f"unallocated ${pack['baseline']['unallocated_budget_usd']}")
             text += "".join(f"\n{line}" for line in render_ties(pack))
+            tests = render_test_terms(pack)
+            if tests:
+                text += f"\n\n{TEST_TERMS_HEADING}:\n" + "\n".join(tests)
             return text, False, {"directives": dv.to_dict(), "allocations": pack["baseline"]["allocations"]}
         if name == "calculate":
             try:
@@ -398,5 +407,7 @@ class Planner:
             trace["problems"] = result["problems"]
         trace["directives"] = result["directives"]
         trace["auto_terms"] = result["auto_terms"]
+        trace["auto_added_comparisons"] = result["auto_added_comparisons"]
+        trace["soft_problems"] = result["soft_problems"]
         trace["row"] = result["row"]
         return trace

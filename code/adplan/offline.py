@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 
 from .data import Request, Store
-from .evidence import build_pack, money
+from .evidence import build_pack, limit_phrase, money, place, scope_place
 from .metrics import clean
 
 
@@ -37,8 +37,28 @@ def _arm_phrase(req: Request, arm: dict) -> str:
     else:
         verdict = "meets" if arm["meets_limit"] else "misses"
         secondary = (f"{arm['secondary_value_pct']}% ({arm['secondary_numerator']}/{arm['secondary_denominator']}), "
-                     f"which {verdict} the {req.secondary_operator} {clean(req.secondary_limit_pct)}% limit")
-    return f"{arm['arm_id']} ({', '.join(arm['ad_ids'])}): {primary}; {secondary}"
+                     f"which {verdict} the limit of {limit_phrase(req.secondary_operator, req.secondary_limit_pct)}")
+    excluded = []
+    for x in arm.get("excluded_deliveries", []):
+        result = (f"{x['qualifying_outcomes']} outcomes on {money(x['spend_usd'])}" if x["outcome_status"] == "confirmed"
+                  else f"outcomes {x['outcome_status']}")
+        excluded.append(f"{x['delivery_id']} ({place(x['region'])}, {x['reason']}: {result})")
+    left_out = f"; not pooled: {'; '.join(excluded)}" if excluded else ""
+    return f"{arm['arm_id']} ({', '.join(arm['ad_ids'])}): {primary}; {secondary}{left_out}"
+
+
+def analyzed_entry(req: Request, cmp_: dict) -> dict:
+    """The deterministic analyzed entry for a completed comparison in the pack: the recorded arms, what changed and
+    what was held fixed from the test's own text, and a finding that states each arm's results."""
+    first = cmp_["arms"][0]
+    return {
+        "status": "analyzed",
+        "comparison_id": cmp_["comparison_id"],
+        "arms": [a["arm_id"] for a in cmp_["arms"]],
+        "varied": _varied(first["changed_element"]),
+        "held_fixed": _held_fixed(first["held_fixed"]),
+        "finding": ". ".join(_arm_phrase(req, a) for a in cmp_["arms"]) + ".",
+    }
 
 
 def submission(store: Store, req: Request) -> dict:
@@ -46,22 +66,12 @@ def submission(store: Store, req: Request) -> dict:
     allocations = pack["baseline"]["allocations"]
     cells = {(c["ad_id"], c["scope_id"]): c for c in pack["cells"]}
 
-    comparisons = []
-    for cmp_ in pack["comparisons"]:
-        first = cmp_["arms"][0]
-        comparisons.append({
-            "status": "analyzed",
-            "comparison_id": cmp_["comparison_id"],
-            "arms": [a["arm_id"] for a in cmp_["arms"]],
-            "varied": _varied(first["changed_element"]),
-            "held_fixed": _held_fixed(first["held_fixed"]),
-            "finding": ". ".join(_arm_phrase(req, a) for a in cmp_["arms"]) + ".",
-        })
+    comparisons = [analyzed_entry(req, cmp_) for cmp_ in pack["comparisons"]]
 
     parts = []
     for a in allocations:
         c = cells[(a["ad_variant_id"], a["scope"]["scope_id"])]
-        region = c["scope"]["region"] or c["scope"]["country"]
+        region = scope_place(c["scope"])
         p, s = c["primary"], c["secondary"]
         if req.objective == "cost_per_outcome":
             primary = f"{money(p['value'])} per qualifying outcome"
@@ -71,10 +81,10 @@ def submission(store: Store, req: Request) -> dict:
             primary = f"{c['qualifying_outcomes']} confirmed outcomes on {money(c['spend_usd'])} of spend"
         projected = " projected (worst case)" if s["status"] == "projected" else ""
         parts.append(f"Fund {a['ad_variant_id']} in {region} with {money(a['allocation_usd'])}: {primary}, "
-                     f"{clean(s['value'])}%{projected} against the {s['operator']} {clean(s['limit'])}% limit.")
+                     f"{clean(s['value'])}%{projected} against a limit of {limit_phrase(s['operator'], s['limit'])}.")
     blocked = [c for c in pack["cells"] if c["scope"]["eligible"] == 1 and not c["fundable"]]
     if blocked:
-        reasons = "; ".join(f"{c['ad_id']} @ {c['scope_id']} ({', '.join(c['blockers'])})" for c in blocked[:4])
+        reasons = "; ".join(f"{c['ad_id']} in {scope_place(c['scope'])} ({', '.join(c['blockers'])})" for c in blocked[:4])
         parts.append(f"Not funded: {reasons}.")
     if not allocations:
         parts.insert(0, "No placement has a confirmed result that meets the secondary limit within an open cap, so nothing is booked.")

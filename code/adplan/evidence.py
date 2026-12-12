@@ -8,13 +8,21 @@ from the records used in the metric table.
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 from .data import Request, Store, _id_key
 from .engine import Directives, block_projection, build_cells, efficiency, fixed_option_sets, metric_row, plan_booking
 from .metrics import clean, funnel_states, meets, primary_value, visible
-from .terms import FLAG_TAGS, auto_directives, merge
+from .terms import FLAG_TAGS, _current_limits, auto_directives, merge, option_cost, option_fits_deadline, test_terms
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+# Compound modifiers the worked samples hyphenate ("Seven-day uninstall rate", "no-show", "two-channel",
+# "First-order delivery failure rate", "test-mode checkout", "in-store purchase").
+HYPHENATED = re.compile(r"\b(seven|no|two|first|test|in) (day|show|channel|order|mode|store)\b", re.I)
+HYPHEN_PAIRS = {("seven", "day"), ("no", "show"), ("two", "channel"), ("first", "order"), ("test", "mode"), ("in", "store")}
+# Regions the samples write with "the": "Eligible placement in the Northeast", "ran in the West Coast".
+REGIONS_WITH_ARTICLE = {"Northeast", "West Coast", "Midwest", "United States"}
 
 
 def month_day(iso: str | None) -> str:
@@ -25,7 +33,26 @@ def month_day(iso: str | None) -> str:
 
 
 def words(snake: str) -> str:
-    return snake.replace("_", " ")
+    def hyphen(m: re.Match) -> str:
+        return f"{m.group(1)}-{m.group(2)}" if (m.group(1).lower(), m.group(2).lower()) in HYPHEN_PAIRS else m.group(0)
+    return HYPHENATED.sub(hyphen, snake.replace("_", " "))
+
+
+def place(name: str | None) -> str:
+    """A region as it reads after "in": "the Northeast", "Boston"."""
+    name = name or "an unnamed region"
+    return f"the {name}" if name in REGIONS_WITH_ARTICLE else name
+
+
+def scope_place(scope: dict | None) -> str:
+    scope = scope or {}
+    return place(scope.get("region") or scope.get("country"))
+
+
+def limit_phrase(operator: str, limit_pct: float) -> str:
+    """A secondary limit in words: "at or below 10%", "at least 80%"."""
+    text = {"<=": "at or below", ">=": "at least", "<": "below", ">": "above"}.get(operator, operator)
+    return f"{text} {clean(limit_pct)}%"
 
 
 def money(value: float | None) -> str:
@@ -35,15 +62,29 @@ def money(value: float | None) -> str:
     return f"${v:,}" if isinstance(v, int) else f"${v:,.2f}"
 
 
+# A delivery of an arm that is not pooled into the arm's result, and why.
+EXCLUDED_INELIGIBLE = "scope outside the assigned eligibility cohort"
+EXCLUDED_OTHER_SCOPE = "scope differs from the arm's main delivery"
+
+
 def _arm_results(store: Store, req: Request, rows: list[dict], dv: Directives) -> dict:
-    """Pooled primary and secondary result for one arm of a completed comparison."""
+    """The result of one arm of a completed comparison.
+
+    Every delivery of the arm gets its own row. The headline spend, outcomes and rates pool only the deliveries
+    recorded in the scope of the arm's first delivery (by ID): a second batch on the same roster and scope is pooled,
+    while a delivery recorded in another scope, such as a refill under the treatment label in a scope outside the
+    assigned eligibility cohort, is listed in excluded_deliveries with its own figures and left out of the result.
+    """
     from .metrics import outcome_state, secondary_state
-    deliveries = []
+    per = []
     for row in sorted(rows, key=lambda r: _id_key(r["delivery_id"])):
         d = store.deliveries[row["delivery_id"]]
-        deliveries.append({"delivery": d,
-                           "outcome": outcome_state(store, req, d["delivery_id"], dv.report_overrides.get(d["delivery_id"])),
-                           "secondary": secondary_state(store, req, d["delivery_id"])})
+        per.append({"delivery": d,
+                    "outcome": outcome_state(store, req, d["delivery_id"], dv.report_overrides.get(d["delivery_id"])),
+                    "secondary": secondary_state(store, req, d["delivery_id"]),
+                    "eligible": (store.scopes.get(d["scope_id"]) or {}).get("eligible") == 1})
+    main_scope = per[0]["delivery"]["scope_id"]
+    deliveries = [x for x in per if x["delivery"]["scope_id"] == main_scope]
     spend = sum(x["delivery"]["spend_usd"] for x in deliveries)
     o_ok = all(x["outcome"]["status"] == "confirmed" for x in deliveries)
     s_ok = all(x["secondary"]["status"] == "confirmed" for x in deliveries)
@@ -52,11 +93,28 @@ def _arm_results(store: Store, req: Request, rows: list[dict], dv: Directives) -
     den = sum(x["secondary"]["denominator"] for x in deliveries) if s_ok else None
     ad_ids = sorted({x["delivery"]["ad_id"] for x in deliveries}, key=_id_key)
     unit_value = dv.unit_values.get(ad_ids[0]) if len(ad_ids) == 1 else None
+
+    def row_of(x: dict) -> dict:
+        d, o, s = x["delivery"], x["outcome"], x["secondary"]
+        pooled = d["scope_id"] == main_scope
+        scope = store.scopes.get(d["scope_id"]) or {}
+        return {"delivery_id": d["delivery_id"], "scope_id": d["scope_id"], "region": scope.get("region") or scope.get("country"),
+                "eligible": x["eligible"], "ad_id": d["ad_id"],
+                "spend_usd": clean(d["spend_usd"]), "qualifying_outcomes": o["count"] if o["status"] == "confirmed" else None,
+                "outcome_status": o["status"], "secondary_numerator": s["numerator"] if s["status"] == "confirmed" else None,
+                "secondary_denominator": s["denominator"] if s["status"] == "confirmed" else None,
+                "secondary_status": s["status"], "pooled": pooled,
+                "reason": None if pooled else (EXCLUDED_OTHER_SCOPE if x["eligible"] else EXCLUDED_INELIGIBLE)}
+
+    rows_out = [row_of(x) for x in per]
     return {
         "arm_id": rows[0]["arm_id"],
-        "delivery_ids": [x["delivery"]["delivery_id"] for x in deliveries],
+        "delivery_ids": [x["delivery"]["delivery_id"] for x in per],
+        "pooled_delivery_ids": [r["delivery_id"] for r in rows_out if r["pooled"]],
+        "excluded_deliveries": [{k: v for k, v in r.items() if k != "pooled"} for r in rows_out if not r["pooled"]],
+        "deliveries": rows_out,
         "ad_ids": ad_ids,
-        "scope_ids": sorted({x["delivery"]["scope_id"] for x in deliveries}, key=_id_key),
+        "scope_ids": [main_scope],
         "spend_usd": clean(spend),
         "qualifying_outcomes": outcomes,
         "outcome_status": "confirmed" if o_ok else next(x["outcome"]["status"] for x in deliveries if x["outcome"]["status"] != "confirmed"),
@@ -156,6 +214,8 @@ def build_pack(store: Store, req: Request, directives: Directives | None = None)
         # "ties": runs of equally ranked cells the booking separated by ID order alone (see engine.plan_booking).
         "baseline": {"allocations": allocations, "unallocated_budget_usd": clean(req.budget_usd - spent),
                      "mode": booking["mode"], "ties": booking["ties"]},
+        # Price and timing of a proposed test stated in the question or a limit in force (terms.test_terms), or None.
+        "test_terms": test_terms(req, _current_limits(store, req)),
     }
 
 
@@ -290,6 +350,51 @@ def _fixed_option_lines(pack: dict) -> list[str]:
     return lines
 
 
+TEST_TERMS_HEADING = ("Test pricing and timing parsed from the request (on a proposed test the harness sets estimated_cost_usd "
+                      "from these, available_for_test_usd and fits_budget from your booking's unallocated budget, and "
+                      "fits_deadline with the timing when the question names the date the result is needed by)")
+
+
+def _option_line(option: dict, unallocated: float, deadline: str | None) -> str:
+    name = f"{option['name'].capitalize()} slot" if option["name"] else "Test price"
+    if option["total_usd"] is not None:
+        price = f"{money(option['total_usd'])} total for both arms"
+    else:
+        fee = f" + {money(option['fee_usd'])} one-time fee" if option["fee_usd"] else ""
+        price = f"{money(option['per_arm_usd'])} media per arm{fee} = {money(option_cost(option))} for 2 arms"
+    cost = option_cost(option)
+    budget = "fits" if cost <= unallocated + 0.005 else f"does not fit (short by {money(cost - unallocated)})"
+    parts = [f"- {name} ({option['source_id']}): {price}. Against the {money(unallocated)} this booking leaves unallocated it {budget}."]
+    if option["needed_per_arm"] is not None:
+        avail = "" if option["available_per_arm"] is None else f", {option['available_per_arm']} available per arm"
+        rate = "" if option["per_day_per_arm"] is None else f", {option['per_day_per_arm']} per arm per day"
+        days = (" -> cannot reach the sample" if option["inventory_short"] else
+                "" if option["delivery_days"] is None else f" -> {option['delivery_days']} delivery day(s)")
+        parts.append(f"Each arm needs {option['needed_per_arm']}{avail}{rate}{days}.")
+    if option["result_date"]:
+        parts.append(f"Start {month_day(option['start_date'])} (day zero) + {option['delivery_days']} delivery + "
+                     f"{option['review_days']} review day(s) = result {month_day(option['result_date'])}.")
+    fits = option_fits_deadline(option, deadline)
+    if fits is not None:
+        parts.append(f"Result needed by {month_day(deadline)} (question): {'fits' if fits else 'does not fit'} the deadline.")
+    return " ".join(parts)
+
+
+def render_test_terms(pack: dict) -> list[str]:
+    """One line per way the request prices a proposed test, with its cost, timing and feasibility under the booking
+    in `pack`. Empty when the request prices no test."""
+    terms = pack.get("test_terms")
+    if not terms:
+        return []
+    unallocated = pack["baseline"]["unallocated_budget_usd"]
+    lines = [_option_line(o, unallocated, terms["deadline"]) for o in terms["options"]]
+    if len(terms["options"]) > 1:
+        prices = " or ".join(f"{money(option_cost(o))} ({o['name'] or o['source_id']})" for o in terms["options"])
+        lines.append(f"- The options are alternatives: set estimated_cost_usd on the proposed test to the price of the one you "
+                     f"choose ({prices}), and the harness fills in that option's timing.")
+    return lines
+
+
 def render_ties(pack: dict) -> list[str]:
     """One line per tie the baseline broke by ID order alone."""
     lines = []
@@ -374,7 +479,8 @@ def render_pack(pack: dict) -> str:
     out.append("\n## Metric table computed from the SELECTED snapshots (one line per ad and scope)")
     out.append(render_cells(pack))
 
-    out.append("\n## Completed comparisons")
+    out.append("\n## Completed comparisons (each arm pools only the deliveries in its main delivery's scope; a delivery "
+               "recorded in another scope is listed as EXCLUDED with its own figures)")
     if not pack["comparisons"]:
         out.append("(none recorded for this case)")
     for cmp_ in pack["comparisons"]:
@@ -382,12 +488,27 @@ def render_pack(pack: dict) -> str:
         for arm in cmp_["arms"]:
             sec = (f"{arm['secondary_value_pct']}% ({arm['secondary_numerator']}/{arm['secondary_denominator']}) meets={arm['meets_limit']}"
                    if arm["secondary_status"] == "confirmed" else arm["secondary_status"])
-            out.append(f"  {arm['arm_id']}: deliveries {arm['delivery_ids']}, ads {arm['ad_ids']}, spend {money(arm['spend_usd'])}, "
+            excluded = [x["delivery_id"] for x in arm["excluded_deliveries"]]
+            pooled = f"deliveries {arm['pooled_delivery_ids']}" + (f" (pooled; {', '.join(excluded)} excluded)" if excluded else "")
+            out.append(f"  {arm['arm_id']}: {pooled}, ads {arm['ad_ids']}, spend {money(arm['spend_usd'])}, "
                        f"outcomes {arm['qualifying_outcomes']} ({arm['outcome_status']}), cost per outcome {arm['cost_per_outcome_usd']}, "
                        f"{arm['primary_name']} {arm['primary_value']}, secondary {sec}")
+            if len(arm["deliveries"]) > 1:
+                for x in arm["deliveries"]:
+                    outcomes = x["qualifying_outcomes"] if x["outcome_status"] == "confirmed" else x["outcome_status"]
+                    secondary = (f"{x['secondary_numerator']}/{x['secondary_denominator']}" if x["secondary_status"] == "confirmed"
+                                 else x["secondary_status"])
+                    verdict = "POOLED" if x["pooled"] else f"EXCLUDED: {x['reason']}"
+                    out.append(f"    {x['delivery_id']} @ {x['scope_id']} [{'ELIGIBLE' if x['eligible'] else 'NOT ELIGIBLE'}]: "
+                               f"spend {money(x['spend_usd'])}, outcomes {outcomes}, secondary {secondary} -> {verdict}")
             out.append(f"    assignment: {arm['assignment_method']}")
             out.append(f"    changed: {arm['changed_element']}")
             out.append(f"    held fixed: {arm['held_fixed']}")
+
+    tests = render_test_terms(pack)
+    if tests:
+        out.append(f"\n## {TEST_TERMS_HEADING}")
+        out.extend(tests)
 
     out.append("\n## Creatives (use inspect_creative to see the image or video frames)")
     for ad in pack["ads"]:
@@ -445,7 +566,7 @@ def standard_refs(pack: dict, allocations: list[dict]) -> list[dict]:
         if scope["eligible"] != 1:
             continue
         cap = "No scope spend cap." if scope["max_spend_usd"] is None else f"Spend cap {money(scope['max_spend_usd'])}."
-        refs.append({"source_id": scope["scope_id"], "detail": f"Eligible placement in {scope['region'] or scope['country']}. {cap}"})
+        refs.append({"source_id": scope["scope_id"], "detail": f"Eligible placement in {scope_place(scope)}. {cap}"})
         for c in pack["cells"]:
             if c["scope_id"] != scope["scope_id"]:
                 continue
@@ -474,12 +595,115 @@ def standard_refs(pack: dict, allocations: list[dict]) -> list[dict]:
                     refs.append({"source_id": lim["limit_id"], "detail": lim["reason"]})
     for c in pack["cells"]:
         if (c["ad_id"], c["scope_id"]) in funded:
-            region = c["scope"]["region"] or c["scope"]["country"]
             for x in c["deliveries"]:
-                d = x["delivery"]
-                refs.append({"source_id": d["delivery_id"],
-                             "detail": f"{c['ad_id']} ran in {region} on {month_day(d['delivery_date'])} and spent {money(d['spend_usd'])}."})
+                refs.append({"source_id": x["delivery"]["delivery_id"], "detail": delivery_detail(x["delivery"], c["scope"])})
     return refs
+
+
+def delivery_detail(d: dict, scope: dict | None) -> str:
+    return f"{d['ad_id']} ran in {scope_place(scope)} on {month_day(d['delivery_date'])} and spent {money(d['spend_usd'])}."
+
+
+# Sentences of an arm's changed_element that describe the arm rather than the change.
+_NOT_A_CHANGE = re.compile(r"^(?:This is the|The caption opens with|The button reads|The ad has no CTA label|Arm [A-Z] contains the change"
+                           r"|Use the (?:served )?ad catalog|The incumbent retains)")
+
+
+def _sentences(text: str) -> list[str]:
+    """Split a record's text into sentences without breaking inside a quoted “…” caption."""
+    quotes: list[str] = []
+
+    def hold(m: re.Match) -> str:
+        quotes.append(m.group(0))
+        return f"\x00{len(quotes) - 1}\x00"
+
+    masked = re.sub(r"“[^”]*”", hold, text)
+    parts = re.split(r"(?<=[.\x00])\s+(?=[A-Z])", masked)
+    return [re.sub(r"\x00(\d+)\x00", lambda m: quotes[int(m.group(1))], p).strip() for p in parts if p.strip()]
+
+
+def change_summary(cmp_: dict) -> str:
+    """What the comparison changed, in the record's own words: the treatment arm's sentences that name the change
+    ("The attachment changed from video to text only", "Added an opening line to the existing ad copy")."""
+    for arm in reversed(cmp_["arms"]):
+        text = arm["changed_element"].split(" / ")[0]
+        sentences = [s.rstrip(".") for s in _sentences(text)]
+        found = [s for s in sentences if not _NOT_A_CHANGE.match(s)]
+        if found:
+            found = list(dict.fromkeys(found))
+            # Later sentences continue the first after "; ": "…presentation; the traffic handoff also reports…".
+            return "; ".join([found[0]] + [s[0].lower() + s[1:] if s[1:2].islower() else s for s in found[1:]])
+    return cmp_["arms"][-1]["changed_element"].split(" / ")[0].strip().rstrip(".")
+
+
+def _arm_brief(arm: dict) -> str:
+    ads = ", ".join(arm["ad_ids"])
+    if arm["outcome_status"] != "confirmed":
+        result = f"outcomes {arm['outcome_status']}"
+    elif arm["cost_per_outcome_usd"] is None:
+        result = f"{arm['qualifying_outcomes']} outcomes on {money(arm['spend_usd'])}"
+    else:
+        result = f"{arm['qualifying_outcomes']} outcomes at {money(arm['cost_per_outcome_usd'])} each"
+    excluded = [x["delivery_id"] for x in arm["excluded_deliveries"]]
+    note = f" ({', '.join(excluded)} excluded)" if excluded else ""
+    return f"{arm['arm_id']} {ads}: {result}{note}"
+
+
+def comparison_detail(cmp_: dict) -> str:
+    """The citation for a completed comparison: what changed, then each arm's ad, outcomes and cost per outcome
+    (pooled deliveries only)."""
+    return f"{change_summary(cmp_)}. " + "; ".join(_arm_brief(a) for a in cmp_["arms"]) + "."
+
+
+def _media_kind(ad: dict) -> str:
+    paths = [p.strip().lower() for p in (ad.get("media_path") or "").splitlines() if p.strip()]
+    if not paths:
+        return "text-only"
+    kinds = {"video" if p.endswith((".mp4", ".mov", ".webm", ".m4v")) else "PDF" if p.endswith(".pdf") else "image" for p in paths}
+    if kinds == {"image"} and len(paths) > 1:
+        return f"{len(paths)}-image"
+    return " and ".join(sorted(kinds))
+
+
+def _normalized(text: str) -> str:
+    return " ".join(re.sub(r"[“”\"‘’']", "", text or "").split()).lower()
+
+
+def ad_detail(ad: dict, reference: str | None = None) -> str:
+    """The citation for an ad: the copy line a recommendation quotes, or the ad's brand, media and CTA."""
+    ref = (reference or "").strip().strip("“”\"").strip()
+    if ref and len(ref) > 3 and _normalized(ref) in _normalized(f"{ad.get('ad_copy') or ''} {ad.get('cta') or ''}"):
+        return f"{ad['brand']} copy line: “{ref}”" + ("" if ref.endswith((".", "!", "?", "…")) else ".")
+    cta = f" with the CTA “{ad['cta']}”" if ad.get("cta") else " with no CTA label"
+    return f"{ad['brand']} {_media_kind(ad)} ad{cta}."
+
+
+def segment_detail(seg: dict) -> str:
+    """The citation for a video segment, as the worked samples write one."""
+    def sec(ms: int) -> str:
+        return f"{ms / 1000:.3f}".rstrip("0").rstrip(".")
+    return (f"{sec(seg['segment_start_ms'])}–{sec(seg['segment_end_ms'])}s in {seg['delivery_id']}: {seg['playbacks_at_start']:,} starts, "
+            f"{seg['playbacks_at_end']:,} reaching the end, {seg['cta_clicks']} CTA clicks.")
+
+
+def record_detail(store: Store, pack: dict, source_id: str, reference: str | None = None) -> str | None:
+    """A deterministic citation detail for a record a creative recommendation rests on, or None for a kind of
+    record this does not describe. The caller has already checked that the ID is citable for the case."""
+    if source_id.startswith("video-segment_"):
+        seg = next((g for rows in store.segments_by_delivery.values() for g in rows if g["segment_report_id"] == source_id), None)
+        return segment_detail(seg) if seg else None
+    if source_id.startswith("ad_") and source_id in store.ads:
+        return ad_detail(store.ads[source_id], reference)
+    if source_id.startswith("delivery_") and source_id in store.deliveries:
+        d = store.deliveries[source_id]
+        return delivery_detail(d, store.scopes.get(d["scope_id"]))
+    if source_id.startswith("ab-test_"):
+        cmp_ = next((c for c in pack["comparisons"] if c["comparison_id"] == source_id), None)
+        return comparison_detail(cmp_) if cmp_ else None
+    if source_id.startswith("ad-limit_"):
+        lim = next((l for c in pack["cells"] for l in c["limits"] if l["limit_id"] == source_id), None)
+        return lim["reason"] if lim and lim["reason"] else None
+    return None
 
 
 def decision_metrics(pack: dict) -> list[dict]:

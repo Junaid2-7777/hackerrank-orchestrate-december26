@@ -17,11 +17,17 @@ Parsed today:
 - fixed booking options that cannot be prorated
 - the worst case of a fixed audit cohort as a projected secondary
 
+`test_terms` reads the price and timing of a proposed test (per-arm media, one-time fees, slot prices, the
+sample each arm needs, the daily rate, review days, the start date and the date the result is needed by).
+`verify.normalize_comparisons` uses them to set the cost and feasibility fields of a proposed comparison.
+
 Each regex matches one dataset template and nothing else; text it does not match is left to the model.
 """
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -75,6 +81,25 @@ COHORT_RECORDED = re.compile(r"records (\w+) \w+ among the (\w+) adjudicated")
 WORST_CASE = "worst-case rate"
 
 NUMBER_WORDS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve".split())}
+
+# Test pricing and timing. In the question: "at least $27 of media per arm plus a one-time $6 setup fee",
+# "$25 of media for each arm", "the $25-per-arm minimum". In a limit in force: "$22 for each arm and the experiment
+# readout setup is $6 once", "Media is $23 per arm with no setup charge", or named slots ("Standard costs $28 total,
+# needs 24 assigned users per arm, has 30 available per arm in total, and delivers 12 per arm per day").
+QUESTION_TEST_PRICE = re.compile(r"\$(\d+(?:\.\d+)?) of media (?:per|for each) arm(?: plus a one-time \$(\d+(?:\.\d+)?) setup fee)?")
+QUESTION_PER_ARM = re.compile(r"\$(\d+(?:\.\d+)?)-per-arm\b")
+LIMIT_PER_ARM = re.compile(r"\$(\d+(?:\.\d+)?) (?:for each arm|per arm)\b")
+LIMIT_FEE_ONCE = re.compile(r"\$(\d+(?:\.\d+)?) once\b")
+SLOT_PRICE = re.compile(r"^(\w+) costs \$(\d+(?:\.\d+)?) total\b")
+TEST_NEEDED = re.compile(r"\b(?:must book|takes|needs) (\d+)\b")
+TEST_AVAILABLE = re.compile(r"\b(\d+) (?:available|approved unique users) per arm\b")
+TEST_PER_DAY = re.compile(r"\b(\d+) assigned per arm per day|\b(?:assign|delivers|deliver) (\d+) per arm (?:per|each) day")
+TEST_REVIEW_DAYS = re.compile(r"\b[Aa]llow (\w+) (?:more )?days? after delivery")
+MONTH_NAMES = ("January February March April May June July August September October November December").split()
+_MONTH = "(?:" + "|".join(MONTH_NAMES) + ")"
+MONTH_DAY = re.compile(r"\b(" + "|".join(MONTH_NAMES) + r") (\d{1,2})\b")
+TEST_START = re.compile(rf"\btest slot is ({_MONTH} \d{{1,2}})\b|\bStart ({_MONTH} \d{{1,2}})\b"
+                        r"|\bclearance for the new \w+ begins (\d{4}-\d{2}-\d{2})\b")
 
 
 def _amount(text: str) -> float:
@@ -482,6 +507,116 @@ def _worst_case_cohort(store: Store, req: Request, auto: AutoTerms) -> None:
                        "numerator": worst, "denominator": cohort,
                        "meets_limit": meets(req.secondary_operator, req.secondary_limit_pct, worst, cohort),
                        "source_id": req.case_id})
+
+
+# -- price and timing of a proposed test -------------------------------------------------------------------
+
+
+def _calendar_date(text: str, as_of: str) -> str | None:
+    """"January 31" or "2026-12-10" as an ISO date, or None when the text is not a real calendar date. A month and
+    day take the cutoff's year, or the next year when that would put the date before the cutoff."""
+    text = text.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return dt.date.fromisoformat(text).isoformat()
+        except ValueError:          # "2026-02-30" from the model
+            return None
+    m = MONTH_DAY.fullmatch(text)
+    if not m:
+        return None
+    cutoff = dt.date.fromisoformat(as_of[:10])
+    try:
+        date = dt.date(cutoff.year, MONTH_NAMES.index(m.group(1)) + 1, int(m.group(2)))
+        if date < cutoff:
+            date = date.replace(year=cutoff.year + 1)
+    except ValueError:
+        return None
+    return date.isoformat()
+
+
+def add_days(iso: str, days: int) -> str:
+    return (dt.date.fromisoformat(iso[:10]) + dt.timedelta(days=days)).isoformat()
+
+
+def _first_int(pattern: re.Pattern, text: str) -> int | None:
+    m = pattern.search(text)
+    if not m:
+        return None
+    return int(next(g for g in m.groups() if g is not None))
+
+
+def _test_option(name: str | None, source_id: str, per_arm: float | None = None, fee: float = 0.0, total: float | None = None,
+                 text: str = "", start: str | None = None, review_days: int | None = None) -> dict:
+    """One way to buy the test: its price, the sample each arm needs and the timing of its result. The result date
+    is the start date (day zero) plus the full delivery days plus the full review days."""
+    needed, available, per_day = _first_int(TEST_NEEDED, text), _first_int(TEST_AVAILABLE, text), _first_int(TEST_PER_DAY, text)
+    short = needed is not None and available is not None and available < needed
+    delivery_days = math.ceil(needed / per_day) if needed and per_day and not short else None
+    result = add_days(start, delivery_days + review_days) if start and delivery_days is not None and review_days is not None else None
+    return {"name": name, "source_id": source_id, "per_arm_usd": per_arm, "fee_usd": fee, "total_usd": total,
+            "needed_per_arm": needed, "available_per_arm": available, "per_day_per_arm": per_day, "inventory_short": short,
+            "start_date": start, "delivery_days": delivery_days, "review_days": review_days, "result_date": result}
+
+
+def option_cost(option: dict, arms: int = 2) -> float:
+    """What the option costs for `arms` arms: a slot's total price, or media per arm times the arms plus the fees."""
+    if option["total_usd"] is not None:
+        return option["total_usd"]
+    return option["per_arm_usd"] * arms + option["fee_usd"]
+
+
+def option_fits_deadline(option: dict, deadline: str | None) -> bool | None:
+    """Whether the option's result settles by the deadline: False when each arm cannot reach its sample from the
+    available units, None when the deadline or the timing is unknown."""
+    if deadline is None:
+        return None
+    if option.get("inventory_short"):
+        return False
+    return None if option.get("result_date") is None else option["result_date"] <= deadline
+
+
+def test_terms(req: Request, limits: list[dict]) -> dict | None:
+    """The price and timing of a proposed test, as the question or a limit in force states them, or None.
+
+    {"options": [one dict per way to buy the test, see _test_option], "deadline": the one calendar date the
+    question names for the result (ISO) or None}. A question that names several dates gives no deadline: which
+    one the result is due by is left to the model.
+    """
+    options: list[dict] = []
+    m = QUESTION_TEST_PRICE.search(req.question)
+    if m:
+        options.append(_test_option(None, req.case_id, per_arm=_amount(m.group(1)), fee=_amount(m.group(2)) if m.group(2) else 0.0))
+    elif (m := QUESTION_PER_ARM.search(req.question)):
+        options.append(_test_option(None, req.case_id, per_arm=_amount(m.group(1))))
+    for lim in limits:
+        reason = lim["reason"] or ""
+        sentences = re.split(r"(?<=\.)\s+", reason)
+        start_m = TEST_START.search(reason)
+        start = _calendar_date(next(g for g in start_m.groups() if g), req.as_of) if start_m else None
+        review = TEST_REVIEW_DAYS.search(reason)
+        review_days = _whole(review.group(1)) if review else None
+        slots = [(s, SLOT_PRICE.match(s)) for s in sentences]
+        slots = [(s, m) for s, m in slots if m]
+        if slots:
+            options += [_test_option(m.group(1).lower(), lim["limit_id"], total=_amount(m.group(2)), text=s, start=start,
+                                     review_days=review_days) for s, m in slots]
+            continue
+        per_arm = LIMIT_PER_ARM.search(reason)
+        if per_arm:
+            fee = LIMIT_FEE_ONCE.search(reason)
+            options.append(_test_option(None, lim["limit_id"], per_arm=_amount(per_arm.group(1)), fee=_amount(fee.group(1)) if fee else 0.0,
+                                        text=reason, start=start, review_days=review_days))
+    if not options:
+        return None
+    unique: dict[tuple, dict] = {}
+    for o in options:      # the same signed terms repeated on several cells are one option
+        unique.setdefault(tuple((k, v) for k, v in o.items() if k != "source_id"), o)
+    dates = {_calendar_date(f"{mon} {day}", req.as_of) for mon, day in MONTH_DAY.findall(req.question)}
+    dates.discard(None)
+    return {"options": list(unique.values()), "deadline": dates.pop() if len(dates) == 1 else None}
+
+
+test_terms.__test__ = False      # not a pytest test, although its name starts with "test"
 
 
 def auto_directives(store: Store, req: Request) -> AutoTerms:
